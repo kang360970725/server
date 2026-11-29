@@ -25,9 +25,9 @@ export function rankTournamentCompetitors<T extends TournamentCompetitor>(compet
             const rounds = competitor.publishedRounds;
             const firstKills = rounds
                 .flatMap(({ firstKillElapsedMs, firstKillAtMs }) =>
-                    firstKillElapsedMs === null || firstKillAtMs === null
+                    firstKillElapsedMs === null
                         ? []
-                        : [{ elapsed: firstKillElapsedMs, at: firstKillAtMs }],
+                        : [{ elapsed: firstKillElapsedMs, at: firstKillAtMs ?? Infinity }],
                 )
                 .sort((a, b) => a.elapsed - b.elapsed || a.at - b.at);
             return {
@@ -39,7 +39,6 @@ export function rankTournamentCompetitors<T extends TournamentCompetitor>(compet
         })
         .sort((a, b) =>
             b.totalPoints - a.totalPoints ||
-            b.bestKills - a.bestKills ||
             (a.fastestFirstKill?.elapsed ?? Infinity) - (b.fastestFirstKill?.elapsed ?? Infinity) ||
             (a.fastestFirstKill?.at ?? Infinity) - (b.fastestFirstKill?.at ?? Infinity) ||
             a.checkedInToStageAtMs - b.checkedInToStageAtMs ||

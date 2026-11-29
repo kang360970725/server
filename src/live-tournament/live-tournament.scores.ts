@@ -5,7 +5,7 @@ import { rankTournamentCompetitors, TournamentRoundScore } from './live-tourname
 type Tx = Prisma.TransactionClient;
 type PublicRow = { ticketId: number; rank: number | null; previousRank?: number | null };
 type StoredLeaderboard = { version?: number; overall?: PublicRow[] };
-const leaderboardVersion = 3;
+const leaderboardVersion = 4;
 
 function storedLeaderboard(value: Prisma.JsonValue): StoredLeaderboard | null {
     return value as StoredLeaderboard | null;

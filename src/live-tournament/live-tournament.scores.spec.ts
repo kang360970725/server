@@ -84,3 +84,44 @@ it('uses one member best complete attempt across every leaderboard', async () =>
     expect(snapshot.byKills).toEqual([expect.objectContaining({ticketId: 2, kills: 5})]);
     expect(snapshot.byFirstKill).toEqual([expect.objectContaining({ticketId: 2, firstKillElapsedMs: 20_000})]);
 });
+
+it('selects an equal-score revival attempt by its faster first score time', async () => {
+    const score = (kills: number, elapsed: number) => ({kills, firstKillElapsedMs: elapsed, firstKillAtMs: elapsed, forfeited: false});
+    const tx = {
+        $queryRaw: jest.fn(),
+        liveTournament: {
+            findUnique: jest.fn().mockResolvedValue({id: 1, status: 'PUBLISHED', leaderboardSnapshot: null}),
+            update: jest.fn(),
+        },
+        liveTournamentEntry: {
+            findUnique: jest.fn().mockResolvedValue({tournamentId: 1}),
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
+                usedAt: new Date(), status: 'SCORING', rounds: [{roundNumber: 2, kills: 4}],
+            }),
+            findMany: jest.fn().mockResolvedValue([
+                {
+                    id: 1, memberId: 9, isRevival: false, competitionName: '选手', onStageAt: new Date(1),
+                    rounds: [
+                        {roundNumber: 1, publishedScore: score(6, 50_000)},
+                        {roundNumber: 2, publishedScore: score(2, 60_000)},
+                    ],
+                },
+                {
+                    id: 2, memberId: 9, isRevival: true, competitionName: '选手', onStageAt: new Date(2),
+                    rounds: [
+                        {roundNumber: 1, publishedScore: score(4, 10_000)},
+                        {roundNumber: 2, publishedScore: score(4, 20_000)},
+                    ],
+                },
+            ]),
+            update: jest.fn(),
+        },
+        liveTournamentRound: {update: jest.fn()},
+    };
+    await publishTournamentRound(tx as any, 2, 2);
+    const snapshot = tx.liveTournament.update.mock.calls[0][0].data.leaderboardSnapshot;
+    expect(snapshot.version).toBe(4);
+    expect(snapshot.overall).toEqual([expect.objectContaining({ticketId: 2, points: 8, fastestScoreElapsedMs: 10_000})]);
+    expect(snapshot.byKills).toEqual([expect.objectContaining({ticketId: 2, kills: 4})]);
+    expect(snapshot.byFirstKill).toEqual([expect.objectContaining({ticketId: 2, firstKillElapsedMs: 10_000})]);
+});
