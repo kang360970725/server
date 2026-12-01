@@ -121,7 +121,7 @@ async function buildTournamentLeaderboard(tx: Tx, tournamentId: number, previous
 
 export async function closeTournamentLeaderboard(tx: Tx, tournamentId: number) {
     await lockTournamentScoring(tx, tournamentId);
-    const unfinished = await tx.liveTournamentEntry.count({
+    const unfinished = await tx.liveTournamentEntry.findMany({
         where: {
             tournamentId, activeMemberId: { not: null },
             OR: [
@@ -129,8 +129,27 @@ export async function closeTournamentLeaderboard(tx: Tx, tournamentId: number) {
                 { isRevival: true, status: { notIn: ['FINISHED', 'VOID'] } },
             ],
         },
+        select: { status: true, isRevival: true },
     });
-    if (unfinished) throw new BadRequestException('请先处理候赛、在赛和待统计选手');
+    if (unfinished.length) {
+        const statusLabels: Record<string, string> = {
+            QUEUED: '候赛',
+            ON_STAGE: '在赛',
+            SCORING: '待统计',
+            UNBOOKED: '复活待预约',
+            BOOKED: '复活已预约',
+            ABSENT: '复活缺席待处理',
+            PENDING_PAYMENT: '复活待支付',
+        };
+        const counts = new Map<string, number>();
+        for (const entry of unfinished) {
+            const label = statusLabels[entry.status]
+                || (entry.isRevival ? '复活待处理' : '未完成参赛记录');
+            counts.set(label, (counts.get(label) || 0) + 1);
+        }
+        const detail = [...counts.entries()].map(([label, count]) => `${label}${count}人`).join('、');
+        throw new BadRequestException(`暂不能锁榜，请先处理：${detail}`);
+    }
     const rounds = await tx.liveTournamentRound.findMany({
         where: { entry: { tournamentId, activeMemberId: { not: null } } },
     });
