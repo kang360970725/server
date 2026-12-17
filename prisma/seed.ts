@@ -67,6 +67,8 @@ async function main() {
         { key: 'chest:page', name: '宝盒活动兼容权限', module: 'ops', type: PermissionType.PAGE, parentKey: 'menu:ops' },
         { key: 'coupons:page', name: '优惠券管理', module: 'coupons', type: PermissionType.PAGE, parentKey: 'menu:ops' },
         { key: 'system:user-logs:page', name: '操作日志', module: 'system', type: PermissionType.PAGE, parentKey: 'menu:user-logs' },
+        { key: 'finance:expense:apply', name: '个人历史费用查询', module: 'finance', type: PermissionType.PAGE, parentKey: 'menu:finance' },
+        { key: 'finance:expense:manage', name: '财务记账与收钱吧对账', module: 'finance', type: PermissionType.PAGE, parentKey: 'menu:finance' },
         { key: 'finance:dashboard:view', name: '财务看板', module: 'finance', type: PermissionType.PAGE, parentKey: 'menu:finance' },
         { key: 'finance:records:list', name: '财务明细', module: 'finance', type: PermissionType.PAGE, parentKey: 'menu:finance' },
         { key: 'finance:offline-fees:page', name: '线下费用', module: 'finance', type: PermissionType.PAGE, parentKey: 'menu:finance' },
@@ -143,6 +145,7 @@ async function main() {
         { key: 'users:internal:reset-password:button', name: '重置后台人员密码', module: 'users', type: PermissionType.BUTTON, parentKey: 'users:internal:page' },
         { key: 'users:internal:delete:button', name: '删除后台人员', module: 'users', type: PermissionType.BUTTON, parentKey: 'users:internal:page' },
         { key: 'staff-ratings:page', name: '服务者评级', module: 'staff-ratings', type: PermissionType.PAGE, parentKey: 'menu:staff-ratings' },
+        { key: 'performance:club:view', name: '俱乐部经营总览', module: 'performance', type: PermissionType.PAGE, parentKey: 'menu:performance' },
         { key: 'performance:dashboard:view', name: '业绩看板', module: 'performance', type: PermissionType.PAGE, parentKey: 'menu:performance' },
         { key: 'penalties:page', name: '罚单管理', module: 'penalties', type: PermissionType.PAGE, parentKey: 'menu:penalties' },
         { key: 'penalties:ticket:create', name: '罚单开单', module: 'penalties', type: PermissionType.PAGE, parentKey: 'menu:penalties' },
@@ -261,6 +264,8 @@ async function main() {
     });
 
     const financePermissionKeys = [
+        'finance:expense:apply',
+        'finance:expense:manage',
         'finance:dashboard:view',
         'finance:records:list',
         'finance:offline-fees:page',

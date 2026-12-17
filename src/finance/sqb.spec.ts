@@ -1,0 +1,95 @@
+import { parseBill } from './sqb-import';
+import { matchBills } from './sqb-match';
+import { zipSync, strToU8 } from 'fflate';
+const csv = (s: string) =>
+  parseBill(
+    Buffer.from(
+      '交易时间,交易金额（元）,收钱吧订单号,交易类型,手续费,交易状态\n' + s,
+    ),
+  );
+const day = '2025-01-01',
+  time = day + ' 00:02:00',
+  raw = time + ',12.34,000123,收款,0.05,成功';
+const bill = csv(raw).lines[0];
+const receipt = {
+  time,
+  id: 'ORDER:1',
+  serial: 'A',
+  refs: ['000123'],
+  staff: '客服',
+  cents: 1234,
+};
+describe('statement reconciliation', () => {
+  it('preserves identifiers and separates partial refunds, duplicates and failed transactions', () => {
+    const result = csv(
+      [
+        raw,
+        raw,
+        raw.replace('收款', '退款').replace('12.34', '3.99'),
+        raw.replace('成功', '失败'),
+      ].join('\n'),
+    );
+    expect(result).toMatchObject({
+      duplicates: 1,
+      skipped: 1,
+      lines: [{ cents: 1234, fee: 5, refs: ['000123'] }, { cents: -399 }],
+    });
+  });
+  it('reads XLSX shared strings, date serials and inline text', () => {
+    const xml =
+      '<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>流水号</t></is></c><c r="C1" t="inlineStr"><is><t>金额</t></is></c></row><row><c r="A2"><v>45658.5</v></c><c r="B2" t="inlineStr"><is><t>00123</t></is></c><c r="C2"><v>9.9</v></c></row></sheetData></worksheet>';
+    const file = zipSync({
+      'xl/worksheets/sheet1.xml': strToU8(xml),
+      'xl/sharedStrings.xml': strToU8('<sst><si><t>交易时间</t></si></sst>'),
+    });
+    expect(parseBill(Buffer.from(file)).lines[0]).toMatchObject({
+      time: '2025-01-01 12:00:00',
+      refs: ['00123'],
+      cents: 990,
+    });
+  });
+  it('rejects conflicting duplicate references and scientific notation', () => {
+    expect(() => csv(raw + '\n' + raw.replace('12.34', '12.35'))).toThrow(
+      '冲突',
+    );
+    expect(() => csv(raw.replace('000123', '1.2E+19'))).toThrow('文本格式');
+  });
+  it('flags amount discrepancies even for an exact id', () => {
+    expect(matchBills(day, [bill], [receipt], [])[0].status).toBe('matched');
+    expect(
+      matchBills(day, [bill], [{ ...receipt, cents: 1233 }], [])[0].status,
+    ).toBe('amount');
+  });
+  it('does not consume a receipt twice or automatically match by amount', () => {
+    const other = { ...bill, key: 'second' };
+    expect(
+      matchBills(day, [bill, other], [receipt], []).map((x) => x.status),
+    ).toEqual(['candidate', 'candidate', 'systemOnly']);
+    expect(
+      matchBills(
+        day,
+        [bill],
+        [{ ...receipt, refs: [], time: '2024-12-31 23:59:59' }],
+        [],
+      )[0].status,
+    ).toBe('candidate');
+  });
+  it('preserves manual links and does not double count linked orders', () => {
+    expect(
+      matchBills(
+        day,
+        [bill],
+        [receipt],
+        [
+          {
+            id: 1,
+            lineKey: bill.key,
+            receiptId: receipt.id,
+            reason: '核实',
+            operatorId: 1,
+          },
+        ],
+      ).map((x) => x.status),
+    ).toEqual(['reviewed']);
+  });
+});

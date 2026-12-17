@@ -773,7 +773,7 @@ export class FinanceService {
                 }),
                 tx.orderRefund.findMany({
                     where: { status: 'SUCCESS', refundedAt: timeWhere },
-                    select: { id: true, refundNo: true, orderId: true, amount: true, channel: true, refundedAt: true,
+                    select: { id: true, refundNo: true, externalRefundId: true, orderId: true, amount: true, channel: true, refundedAt: true,
                         order: { select: { autoSerial: true, orderSource: true, status: true, dispatcherId: true,
                             dispatcher: { select: { name: true, userType: true } },
                             latestPayment: { select: { paymentNo: true, clientSn: true, providerSn: true, transactionId: true } } } } },
@@ -841,7 +841,7 @@ export class FinanceService {
             }
             for (const r of refunds) {
                 items.push({
-                    receiptId: `REFUND:${r.id}`, kind: 'REFUND', orderId: r.orderId,
+                    receiptId: `REFUND:${r.id}`, refundNo:r.refundNo, externalRefundId:r.externalRefundId, kind: 'REFUND', orderId: r.orderId,
                     autoSerial: r.order.autoSerial, paymentTime: r.refundedAt!, paidAmount: -Number(r.amount),
                     refundAmount: Number(r.amount), refundStatus: 'SUCCESS', orderStatus: r.order.status,
                     channel: r.channel, orderSource: r.order.orderSource || 'CUSTOMER_SERVICE_MANUAL',

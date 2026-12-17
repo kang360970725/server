@@ -19,6 +19,13 @@ import { Permissions } from '../auth/decorators/permissions.decorator';
 export class PermissionController {
     constructor(private readonly permissionService: PermissionService) {}
 
+    @Get('tree/view')
+    @UseGuards(PermissionsGuard)
+    @Permissions('system:permission:page', 'system:role:page')
+    readPermissionTree() {
+        return this.permissionService.readPermissionTree();
+    }
+
     @Get('tree')
     @UseGuards(PermissionsGuard)
     @Permissions('system:permission:page')

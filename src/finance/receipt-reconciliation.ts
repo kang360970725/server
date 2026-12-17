@@ -20,7 +20,7 @@ export function receiptRange(input: { startDate?: string; endDate?: string }) {
 }
 
 export type ReceiptItem = {
-  receiptId: string; kind: string; orderId?: number; autoSerial: string;
+  receiptId: string; refundNo?:string; externalRefundId?:string|null; kind: string; orderId?: number; autoSerial: string;
   paymentTime: Date | string; paidAmount: number; channel: string; orderSource: string;
   dispatcherId?: number | null; dispatcherName?: string | null; dispatcherUserType?: string | null;
   paymentNo?: string | null; clientSn?: string | null; providerSn?: string | null; transactionId?: string | null;

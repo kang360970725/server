@@ -285,6 +285,11 @@ export class PermissionService {
         await this.ensureRentalAccountPermissionTree();
         await this.ensureRentalOrderPermissions();
         await this.ensureMembershipPermissionTree();
+        return this.readPermissionTree();
+    }
+
+    // Read-only menu/role editor endpoint. No permission initialization or reparenting.
+    async readPermissionTree() {
 
         const permissions = await this.prisma.permission.findMany({
             orderBy: { id: 'asc' },

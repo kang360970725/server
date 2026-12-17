@@ -3080,3 +3080,65 @@ model LiveTournamentRound {
 
   @@id([entryId, roundNumber])
 }
+
+model FinanceExpense {
+  id Int @id @default(autoincrement())
+  requestKey String @unique @db.VarChar(64)
+  applicantId Int
+  category String @db.VarChar(40)
+  payee String @db.VarChar(80)
+  purpose String @db.VarChar(300)
+  amount Decimal @db.Decimal(12,2)
+  incurredOn String @db.Char(10)
+  voucher String @db.VarChar(200)
+  status String @default("PENDING") @db.VarChar(16)
+  reviewerId Int?
+  reviewedAt DateTime?
+  reason String? @db.VarChar(200)
+  payerId Int?
+  paidOn String? @db.Char(10)
+  paymentRef String? @unique @db.VarChar(100)
+  recordedAt DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([status,paidOn])
+  @@index([applicantId,createdAt])
+  @@map("finance_expenses")
+}
+
+model FinanceDailyReceipt {
+  day String @db.Char(10)
+  version Int
+  gross Decimal @db.Decimal(12,2)
+  refund Decimal @db.Decimal(12,2)
+  note String @db.VarChar(200)
+  operatorId Int
+  createdAt DateTime @default(now())
+  @@id([day,version])
+  @@map("finance_daily_receipts")
+}
+
+model SqbStatementLine {
+  key String @id @db.Char(64)
+  day String @db.Char(10)
+  time String @db.Char(19)
+  refs Json
+  cents Int
+  fee Int?
+  operatorId Int
+  createdAt DateTime @default(now())
+  @@index([day])
+  @@map("sqb_statement_lines")
+}
+
+model SqbReview {
+  id Int @id @default(autoincrement())
+  day String @db.Char(10)
+  lineKey String? @unique @db.Char(64)
+  receiptId String? @unique @db.VarChar(100)
+  reason String @db.VarChar(200)
+  operatorId Int
+  createdAt DateTime @default(now())
+  @@index([day])
+  @@map("sqb_reviews")
+}

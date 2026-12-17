@@ -1,9 +1,14 @@
+import { clubOverview, ClubActor } from './club-overview';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class DashboardService {
     constructor(private prisma: PrismaService) {}
+
+    club(user: ClubActor, period: string) {
+        return clubOverview(this.prisma, user, period);
+    }
 
     private parseRange(query: { startAt?: string; endAt?: string }) {
         const now = new Date();
