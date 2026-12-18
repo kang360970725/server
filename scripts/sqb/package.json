@@ -1,0 +1,7 @@
+{
+  "name": "bluecat-sqb-sync",
+  "private": true,
+  "dependencies": {
+    "playwright": "1.62.1"
+  }
+}

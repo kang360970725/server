@@ -93,3 +93,110 @@ describe('statement reconciliation', () => {
     ).toEqual(['reviewed']);
   });
 });
+
+describe('merchant platform daily export', () => {
+  const header =
+    '交易完成时间,商户流水号,商户内部订单号,商户订单号,收款通道订单号,收款金额,交易类型/交易模式,交易状态,支付手续费,结算金额,币种/货币类型,门店号';
+  const summary =
+    '总交易成功金额为：12.34, 总交易成功笔数为: 1, 手续费为: 0.05, 结算金额为: 12.29';
+  const sample = [
+    header,
+    time + ',0001,0002,0003,0004,12.34,付款,成功,0.05,12.29,CNY,001',
+    time + ',0005,0006,0007,0008,100,付款,失败,0,0,CNY,001',
+    summary,
+    '说明：金额定义',
+  ].join('\n');
+  it('verifies footer and excludes failures and account details', () => {
+    expect(parseBill(Buffer.from(sample))).toMatchObject({
+      verified: true,
+      stores: ['001'],
+      skipped: 1,
+      settlement: 1229,
+      lines: [{ refs: ['0001', '0004', '0003', '0002'], fee: 5, cents: 1234 }],
+    });
+  });
+  it('halts on incorrect totals, fee, count or settlement', () => {
+    for (const field of ['12.34', '0.05', '12.29', '笔数为: 1'])
+      expect(() =>
+        parseBill(
+          Buffer.from(
+            sample.replace(summary, summary.replace(field, field + '1')),
+          ),
+        ),
+      ).toThrow();
+  });
+  it('shows shared candidates with signed delay, excludes distant orders and never pairs by time', () => {
+    const orders = [1210, 65, -1800, 1801].map((s, i) => ({
+      ...receipt,
+      id: String(i),
+      refs: [],
+      time: new Date(Date.parse(time.replace(' ', 'T') + 'Z') + s * 1000)
+        .toISOString()
+        .slice(0, 19)
+        .replace('T', ' '),
+    }));
+    const result = matchBills(day, [bill, { ...bill, key: 'b' }], orders, []);
+    expect(result[0]).toMatchObject({
+      status: 'candidate',
+      candidateCount: 3,
+      candidates: [
+        { delay: 65, shared: true },
+        { delay: 1210, shared: true },
+        { delay: -1800, shared: true },
+      ],
+    });
+    expect(result.filter((r) => r.status === 'systemOnly')).toHaveLength(3);
+  });
+});
+
+describe('daily sync safety', () => {
+  it('previews without writes and blocks automatic replacement of an existing day', async () => {
+    const { SqbController } = await import('./sqb.controller');
+    const createMany = jest.fn();
+    const db = {
+      sqbStatementLine: { findMany: async () => [], createMany },
+      financeDailyReceipt: { findFirst: async () => ({ version: 1 }) },
+      $transaction: jest.fn((fn) => fn(db)),
+    };
+    const service = {
+      dashboardReconciliation: async () => ({
+        data: {
+          rows: [
+            {
+              detailRows: [
+                {
+                  channel: 'MANUAL',
+                  receiptId: 'a',
+                  paymentTime: '2024-12-31T16:03:00Z',
+                  paidAmount: 12.34,
+                  autoSerial: 'local',
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    };
+    const controller = new SqbController(db as any, service as any);
+    const file = {
+      buffer: Buffer.from(
+        [
+          '交易完成时间,商户流水号,收款金额,支付手续费,结算金额',
+          time + ',000123,12.34,0.05,12.29',
+          '总交易成功金额为：12.34, 总交易成功笔数为: 1, 手续费为: 0.05, 结算金额为: 12.29',
+        ].join('\n'),
+      ),
+    };
+    const actor = { user: { userId: 1 } };
+    const preview = await controller.upload(actor, file, { syncDay: day });
+    expect(preview).toMatchObject({
+      verified: true,
+      trial: { systemCount: 1, difference: 0, matched: 0, candidates: 1 },
+    });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    await expect(
+      controller.upload(actor, file, { syncDay: day, confirm: preview.token }),
+    ).rejects.toThrow('已有日账');
+    expect(createMany).not.toHaveBeenCalled();
+  });
+});

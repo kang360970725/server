@@ -53,12 +53,23 @@ export class SqbController {
   async upload(
     @Req() req: Actor,
     @UploadedFile() file: { buffer: Buffer },
-    @Body() body: { confirm?: string },
+    @Body() body: { confirm?: string; syncDay?: string },
   ) {
     if (!file?.buffer) throw new BadRequestException('请选择账单');
-    const { lines, skipped, duplicates } = parseBill(file.buffer);
+    const { lines, skipped, duplicates, verified, settlement } = parseBill(
+      file.buffer,
+    );
     const days = [...new Set(lines.map((b) => b.day))].sort();
     if (days.length > 31) throw new BadRequestException('单次最多导入 31 天');
+    if (
+      body.syncDay &&
+      (!verified ||
+        days.length !== 1 ||
+        days[0] !== body.syncDay ||
+        days[0] >= shanghaiReceiptDay(new Date()) ||
+        duplicates)
+    )
+      throw new BadRequestException('自动同步仅接受已校验的完整历史单日流水');
     const existing = await this.db.sqbStatementLine.findMany({
       where: { key: { in: lines.map((l) => l.key) } },
     });
@@ -89,15 +100,50 @@ export class SqbController {
       duplicates: duplicates + existing.length,
       count: fresh.length,
       ...total(fresh),
+      verified,
+      settlement,
       sample: fresh.slice(0, 3),
     };
-    if (!body.confirm) return summary;
+    if (!body.confirm) {
+      if (days.length !== 1 || !fresh.length) return summary;
+      const receipts = await this.receipts(days[0]);
+      const local = receipts.filter((r) => r.time.startsWith(days[0]));
+      const rows = matchBills(days[0], lines, receipts, []);
+      return {
+        ...summary,
+        trial: {
+          systemCount: local.length,
+          systemNet: local.reduce((a, r) => a + r.cents, 0),
+          difference:
+            lines.reduce((a, l) => a + l.cents, 0) -
+            local.reduce((a, r) => a + r.cents, 0),
+          matched: rows.filter((r) => r.status === 'matched').length,
+          candidates: rows.filter((r) => r.status === 'candidate').length,
+          ambiguous: rows.filter(
+            (r) => r.candidateCount > 1 || r.candidates?.some((c) => c.shared),
+          ).length,
+          billOnly: rows.filter((r) => r.status === 'billOnly').length,
+          amount: rows.filter((r) => r.status === 'amount').length,
+          systemOnly: rows.filter((r) => r.status === 'systemOnly').length,
+        },
+      };
+    }
     if (body.confirm !== token || !fresh.length)
       throw new ConflictException('预览已过期或没有可导入的交易，请重新预览');
     const operatorId = req.user.userId;
     try {
       await this.db.$transaction(
         async (tx) => {
+          if (
+            body.syncDay &&
+            ((await tx.financeDailyReceipt.findFirst({
+              where: { day: body.syncDay },
+            })) ||
+              (await tx.sqbStatementLine.findFirst({
+                where: { day: body.syncDay },
+              })))
+          )
+            throw new ConflictException('已有日账或流水，请人工核对后再补录');
           await tx.sqbStatementLine.createMany({
             data: fresh.map((l) => ({ ...l, operatorId })),
           });
@@ -136,19 +182,30 @@ export class SqbController {
   @Post('list')
   @Permissions(view, manage)
   async list(@Body() { day }: { day: string }) {
-    const range = validateDay(day);
-    const [lines, decisions, source] = await Promise.all([
+    validateDay(day);
+    const [lines, decisions, receipts] = await Promise.all([
       this.db.sqbStatementLine.findMany({
         where: { day },
         orderBy: { time: 'desc' },
       }),
       this.db.sqbReview.findMany({ where: { day } }),
-      this.finance.dashboardReconciliation({
-        startDate: shanghaiReceiptDay(new Date(+range.startAt - 86400000)),
-        endDate: shanghaiReceiptDay(range.endAt),
-      }),
+      this.receipts(day),
     ]);
-    const receipts: Receipt[] = source.data.rows
+    return {
+      day,
+      ...total(lines),
+      count: lines.length,
+      rows: matchBills(day, lines as unknown as Bill[], receipts, decisions),
+    };
+  }
+
+  private async receipts(day: string): Promise<Receipt[]> {
+    const range = validateDay(day);
+    const source = await this.finance.dashboardReconciliation({
+      startDate: shanghaiReceiptDay(new Date(+range.startAt - 86400000)),
+      endDate: shanghaiReceiptDay(range.endAt),
+    });
+    return source.data.rows
       .flatMap((d) => d.detailRows)
       .filter(
         (r) =>
@@ -191,12 +248,6 @@ export class SqbController {
               ]
         ).filter(Boolean),
       }));
-    return {
-      day,
-      ...total(lines),
-      count: lines.length,
-      rows: matchBills(day, lines as unknown as Bill[], receipts, decisions),
-    };
   }
 
   @Post('review')

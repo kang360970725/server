@@ -27,7 +27,9 @@ export function matchBills(
     bill?: Bill;
     receipt?: Receipt;
     decision?: Decision;
-    candidates?: Receipt[];
+    candidates?: (Receipt & { delay: number; shared: boolean })[];
+    candidateCount?: number;
+    evidence?: 'reference' | 'amountTime';
   }[] = [];
   const used = new Set<string>(),
     closed = new Set<string>();
@@ -56,6 +58,7 @@ export function matchBills(
       const key = Math.sign(r.cents) + ':' + ref;
       index.set(key, [...(index.get(key) || []), r]);
     }
+  // Neighbouring days are hints only. Never move a receipt across accounting days.
   const byAmount = new Map<number, Receipt[]>();
   for (const r of receipts) {
     const group = byAmount.get(r.cents) || [];
@@ -82,20 +85,35 @@ export function matchBills(
       });
     }
   }
+  const claims = new Map<string, number>();
+  const suggestions = pending.map((bill, i) => {
+    if (hits[i].length === 1 && counts.get(hits[i][0].id) === 1)
+      return undefined;
+    const at = seconds(bill.time);
+    const pool = hits[i].length ? hits[i] : byAmount.get(bill.cents) || [];
+    const ranked = pool
+      .filter((r) => !used.has(r.id) && (hits[i].length || !counts.has(r.id)))
+      .map((r) => ({ ...r, delay: seconds(r.time) - at }))
+      .filter((r) => hits[i].length || Math.abs(r.delay) <= 30 * 60)
+      .sort(
+        (a, b) =>
+          Math.abs(a.delay) - Math.abs(b.delay) || a.id.localeCompare(b.id),
+      );
+    for (const r of ranked) claims.set(r.id, (claims.get(r.id) || 0) + 1);
+    return { top: ranked.slice(0, 10), count: ranked.length };
+  });
   for (const [i, bill] of pending.entries()) {
-    if (hits[i].length === 1 && counts.get(hits[i][0].id) === 1) continue;
-    const candidates = hits[i].length
-      ? hits[i]
-      : (byAmount.get(bill.cents) || []).filter(
-          (r) =>
-            !used.has(r.id) &&
-            r.cents === bill.cents &&
-            Math.abs(seconds(r.time) - seconds(bill.time)) <= 600,
-        );
+    if (!suggestions[i]) continue;
+    const { top: candidates, count } = suggestions[i];
     results.push({
       bill,
       status: candidates.length ? 'candidate' : 'billOnly',
-      candidates: candidates.slice(0, 10),
+      evidence: hits[i].length ? 'reference' : 'amountTime',
+      candidateCount: count,
+      candidates: candidates.map((r) => ({
+        ...r,
+        shared: claims.get(r.id) > 1,
+      })),
     });
   }
   for (const receipt of available)

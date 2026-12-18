@@ -111,13 +111,19 @@ const names = {
   time: '交易完成时间|交易时间|支付时间|收款时间|交易日期时间|付款时间|完成时间',
   id: '收钱吧流水号|收钱吧订单号|交易流水号|交易单号|流水号|平台订单号|订单号|收钱吧交易号',
   merchant: '商户订单号|商户单号|商户流水号|商户订单编号',
-  third: '第三方订单号|支付渠道订单号|微信支付宝订单号|渠道订单号|支付流水号',
+  store: '门店号',
+  serial: '商户流水号',
+  internal: '商户内部订单号',
+  currency: '币种/货币类型|币种',
+  settlement: '结算金额',
+  third:
+    '收款通道订单号|第三方订单号|支付渠道订单号|微信支付宝订单号|渠道订单号|支付流水号',
   refundId: '退款流水号|退款单号|退款订单号|商户退款单号',
   amount: '交易金额|收款金额|订单金额|实收金额|支付金额|金额|交易总额',
   refund: '退款金额|退货金额',
-  kind: '交易类型|收支类型|业务类型|类型',
+  kind: '交易类型/交易模式|交易类型|收支类型|业务类型|类型',
   status: '交易状态|订单状态|状态',
-  fee: '手续费|交易手续费|服务费',
+  fee: '支付手续费|手续费|交易手续费|服务费',
 };
 function cents(raw: string, n: number) {
   const s = raw.replace(/[,￥¥\s]/g, '');
@@ -151,6 +157,9 @@ export function parseBill(buf: Buffer) {
   if (start < 0)
     fail('首张表需要交易时间、交易金额和交易流水号或商户订单号，请核对表头');
   const items = new Map<string, Bill>();
+  let footer: string | undefined;
+  let settlement = 0;
+  const stores = new Set<string>();
   let skipped = 0,
     duplicates = 0;
   for (let i = start + 1; i < rows.length; i++) {
@@ -160,6 +169,16 @@ export function parseBill(buf: Buffer) {
         (row[cols[k]] || '').trim().replace(/^['=]/, '').trim();
     if (!row.some(Boolean) || /^(合计|总计|汇总)/.test(row.find(Boolean) || ''))
       continue;
+    const first = row.find(Boolean)?.trim() || '';
+    if (/^总交易成功金额为[：:]/.test(first)) {
+      if (footer) fail('存在多份汇总，请分开导入');
+      footer = row.join(',');
+      continue;
+    }
+    if (footer && /^说明[：:]/.test(first)) continue;
+    if (footer) fail('汇总后仍有交易行，请核对原文件');
+    if (get('currency') && get('currency') !== 'CNY') fail('仅支持人民币交易');
+    if (get('store')) stores.add(get('store'));
     const status = get('status');
     if (/失败|已关闭|未支付|已取消|处理中|待支付/.test(status)) {
       skipped++;
@@ -205,8 +224,10 @@ export function parseBill(buf: Buffer) {
     const refs = [
       isRefund ? get('refundId') : '',
       get('id'),
+      cols.internal >= 0 ? get('serial') : '',
       get('third'),
       get('merchant'),
+      get('internal'),
     ].filter((x) => x && x !== '-' && x !== '--');
     if (
       !amount ||
@@ -230,8 +251,38 @@ export function parseBill(buf: Buffer) {
         fail('第 ' + n + ' 行流水号相同但内容冲突，请检查退款单号或金额');
       duplicates++;
     }
+    if (cols.settlement >= 0) settlement += cents(get('settlement'), n);
     items.set(key, item);
   }
   if (!items.size || items.size > 5000) fail('每次请导入 1 至 5000 条成功交易');
-  return { lines: [...items.values()], duplicates, skipped };
+  const lines = [...items.values()];
+  if (footer) {
+    const read = (name: string) => {
+      const field = footer
+        .split(/[,，]/)
+        .map((v) => v.trim())
+        .find((v) => v.startsWith(name + '为'));
+      if (!field) fail('缺少收钱吧汇总字段 ' + name);
+      return field.split(/[：:]/)[1]?.trim() || '';
+    };
+    if (
+      String(lines.length) !== read('总交易成功笔数') ||
+      lines.reduce((a, b) => a + b.cents, 0) !==
+        cents(read('总交易成功金额'), rows.length) ||
+      lines.some((l) => l.fee === null) ||
+      lines.reduce((a, b) => a + b.fee, 0) !==
+        cents(read('手续费'), rows.length) ||
+      cols.settlement < 0 ||
+      settlement !== cents(read('结算金额'), rows.length)
+    )
+      fail('明细笔数、金额、手续费或结算金额与收钱吧汇总不符，请检查文件');
+  }
+  return {
+    lines,
+    duplicates,
+    skipped,
+    verified: !!footer,
+    stores: [...stores],
+    settlement: cols.settlement >= 0 ? settlement : null,
+  };
 }
