@@ -2,6 +2,7 @@
   "name": "bluecat-sqb-sync",
   "private": true,
   "dependencies": {
+    "fflate": "0.8.2",
     "playwright": "1.62.1"
   }
 }

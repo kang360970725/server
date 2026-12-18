@@ -1,0 +1,58 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import {
+  BadGatewayException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+export function syncMode() {
+  const mode = process.env.SQB_SYNC_MODE;
+  return (mode === 'preview' || mode === 'import') &&
+    process.env.SQB_STORE_NO?.trim() &&
+    process.env.SQB_WORKER_URL &&
+    (process.env.SQB_WORKER_SECRET?.length || 0) >= 32
+    ? mode
+    : 'off';
+}
+export async function getStatement(day: string) {
+  if (syncMode() === 'off')
+    throw new ServiceUnavailableException('未配置收钱吧自动同步');
+  const url = new URL(process.env.SQB_WORKER_URL);
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  )
+    throw new ServiceUnavailableException('采集器地址需为 HTTPS');
+  const ts = String(Date.now()),
+    nonce = randomBytes(16).toString('hex');
+  const signature = createHmac('sha256', process.env.SQB_WORKER_SECRET)
+    .update([day, ts, nonce].join('\n'))
+    .digest('hex');
+  try {
+    const response = await fetch(new URL('/statement', url), {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(180000),
+      headers: {
+        'x-sqb-day': day,
+        'x-sqb-ts': ts,
+        'x-sqb-nonce': nonce,
+        'x-sqb-signature': signature,
+      },
+    });
+    const size = Number(response.headers.get('content-length'));
+    if (
+      !response.ok ||
+      !size ||
+      size > 5242880 ||
+      response.headers.get('content-encoding')
+    )
+      throw Error();
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length !== size) throw Error();
+    return buffer;
+  } catch {
+    throw new BadGatewayException('采集失败，请查看采集服务登录与导出状态');
+  }
+}

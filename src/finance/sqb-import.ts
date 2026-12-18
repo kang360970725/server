@@ -159,6 +159,7 @@ export function parseBill(buf: Buffer) {
   const items = new Map<string, Bill>();
   let footer: string | undefined;
   let settlement = 0;
+  let missingStore = false;
   const stores = new Set<string>();
   let skipped = 0,
     duplicates = 0;
@@ -179,6 +180,7 @@ export function parseBill(buf: Buffer) {
     if (footer) fail('汇总后仍有交易行，请核对原文件');
     if (get('currency') && get('currency') !== 'CNY') fail('仅支持人民币交易');
     if (get('store')) stores.add(get('store'));
+    else missingStore = true;
     const status = get('status');
     if (/失败|已关闭|未支付|已取消|处理中|待支付/.test(status)) {
       skipped++;
@@ -283,6 +285,7 @@ export function parseBill(buf: Buffer) {
     skipped,
     verified: !!footer,
     stores: [...stores],
+    missingStore,
     settlement: cols.settlement >= 0 ? settlement : null,
   };
 }

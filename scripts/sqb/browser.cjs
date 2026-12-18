@@ -1,9 +1,8 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const {
-  shanghaiReceiptDay,
-} = require('../../src/finance/receipt-reconciliation');
+const shanghaiReceiptDay = (date) =>
+  new Date(+date + 28800000).toISOString().slice(0, 10);
 const { signIn, transactions: url } = require('./auth.cjs');
 const limit = 5242880;
 function unpack(bytes) {
@@ -32,7 +31,7 @@ function check(ok, msg) {
   if (!ok) throw new Error(msg);
 }
 
-async function download(day, login, verify = false) {
+async function download(day, login, verify = false, fresh = false) {
   const { chromium } = require('playwright');
   const profile = path.join(
     os.homedir(),
@@ -41,7 +40,12 @@ async function download(day, login, verify = false) {
   );
   await fs.mkdir(profile, { recursive: true, mode: 0o700 });
   const ctx = await chromium.launchPersistentContext(profile, {
-    channel: 'chrome',
+    channel: process.platform === 'linux' ? undefined : 'chrome',
+    env: Object.fromEntries(
+      ['PATH', 'HOME', 'LANG', 'TMPDIR', 'TZ', 'XDG_RUNTIME_DIR']
+        .filter((k) => process.env[k])
+        .map((k) => [k, process.env[k]]),
+    ),
     headless: !login,
     acceptDownloads: true,
     timezoneId: 'Asia/Shanghai',
@@ -82,17 +86,26 @@ async function download(day, login, verify = false) {
     };
     const today = shanghaiReceiptDay(new Date());
     // Only reuse today's export after the provider's afternoon fee update.
-    const recent = row.filter({
-      hasText: verify
-        ? new RegExp('生成成功|生成中')
-        : new RegExp(today + ' (1[5-9]|2[0-3]):'),
+    let recent = row.filter({
+      hasText:
+        verify && !fresh
+          ? new RegExp('生成成功|生成中')
+          : new RegExp(today + ' (1[5-9]|2[0-3]):'),
     });
     await page
       .locator('.ant-spin-spinning')
       .first()
       .waitFor({ state: 'hidden' });
-    if (!(await recent.count())) {
-      console.log('未找到对应任务，准备按日申请导出');
+    if (fresh) {
+      // Never trust an existing, potentially filtered, same-day export.
+      const prior = (await row.allTextContents()).flatMap(
+        (t) => t.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/g) || [],
+      );
+      if (prior.length)
+        recent = recent.filter({ hasNotText: new RegExp(prior.join('|')) });
+    }
+    if (fresh || !(await recent.count())) {
+      console.log('按交易日申请导出');
       await close();
       await page.getByText('自定义', { exact: true }).first().click();
       for (const [label, time] of [
@@ -106,6 +119,20 @@ async function download(day, login, verify = false) {
             '.ant-calendar-picker-container:visible input.ant-calendar-input, .ant-picker-dropdown:visible input',
           )
           .first();
+        if (!(await input.isEditable()))
+          await editor.waitFor({ timeout: 1500 }).catch(() => {});
+        if (!(await input.isEditable()) && !(await editor.isVisible())) {
+          const target = page.locator('[title="' + day + '"]:visible');
+          if (!(await target.count())) {
+            const prev = page.locator('.ant-picker-header-prev-btn:visible');
+            if ((await prev.count()) === 1) await prev.click();
+          }
+          if ((await target.count()) !== 1) throw Error('未找到对应日期');
+          await target.first().click();
+          const ok = page.getByText(/^确\s*定$/).filter({ visible: true });
+          if ((await ok.count()) === 1) await ok.click();
+          continue;
+        }
         const field = (await editor.isVisible()) ? editor : input;
         await field.fill(day + ' ' + time);
         await field.press('Enter');

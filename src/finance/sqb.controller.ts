@@ -1,3 +1,6 @@
+import { Cron } from '@nestjs/schedule';
+import { Logger } from '@nestjs/common';
+import { syncMode, getStatement } from './sqb-worker';
 import {
   Controller,
   Post,
@@ -43,6 +46,91 @@ export class SqbController {
     private db: PrismaService,
     private finance: FinanceService,
   ) {}
+  private syncing = false;
+
+  @Cron('0 15 15,18,22 * * *', { timeZone: 'Asia/Shanghai' })
+  async scheduledSync() {
+    const now = new Date();
+    if (syncMode() === 'off' || this.syncing) return;
+    const first = process.env.SQB_SYNC_FROM;
+    if (!first || !/^\d{4}-\d{2}-\d{2}$/.test(first)) return;
+    for (let offset = 1; offset <= 7; offset++) {
+      const day = shanghaiReceiptDay(new Date(+now - offset * 86400000));
+      if (day < first) break;
+      try {
+        if (await this.db.financeDailyReceipt.findFirst({ where: { day } }))
+          continue;
+        const result = await this.collect(day, 0);
+        Logger.log(
+          JSON.stringify({
+            day,
+            mode: result.mode,
+            added: result.added,
+            difference: result.trial?.difference,
+          }),
+          'SQB',
+        );
+      } catch (error) {
+        Logger.warn(
+          day + ' 同步未完成 ' + (error?.getStatus?.() || 'ERROR'),
+          'SQB',
+        );
+        if (error?.getStatus?.() !== 409) break;
+      }
+    }
+  }
+
+  @Post('sync')
+  @Permissions(manage)
+  async sync(@Req() req: Actor, @Body() body: { day: string; mode: string }) {
+    if (body.mode !== syncMode())
+      throw new ConflictException('同步配置已变化，请刷新');
+    return this.collect(body.day, req.user.userId);
+  }
+
+  private async collect(day: string, operatorId: number) {
+    const mode = syncMode();
+    if (mode === 'off') throw new BadRequestException('采集未启用');
+    const age = Date.now() - validateDay(day).startAt.getTime();
+    if (age < 39 * 3600000 || age > 8 * 86400000)
+      throw new BadRequestException(
+        '仅支持近七个已结束交易日，昨日账单请于北京时间15点后抓取',
+      );
+    if (this.syncing) throw new ConflictException('正在同步，请稍后再试');
+    this.syncing = true;
+    try {
+      const file = { buffer: await getStatement(day) };
+      const actor = { user: { userId: operatorId } };
+      const preview = await this.upload(actor, file, { syncDay: day });
+      if (
+        preview.duplicates &&
+        (preview.count ||
+          (await this.db.sqbStatementLine.count({ where: { day } })) !==
+            preview.duplicates)
+      )
+        throw new ConflictException('部分流水重复或不完整，请人工核对');
+      const added =
+        mode === 'import' && preview.count
+          ? (
+              await this.upload(actor, file, {
+                syncDay: day,
+                confirm: preview.token,
+              })
+            ).count
+          : 0;
+      return {
+        day,
+        mode,
+        added,
+        count: preview.count + preview.duplicates,
+        net: preview.count ? preview.gross - preview.refund : null,
+        trial: 'trial' in preview ? preview.trial : undefined,
+      };
+    } finally {
+      this.syncing = false;
+    }
+  }
+
   @Post('import')
   @Permissions(manage)
   @UseInterceptors(
@@ -56,9 +144,23 @@ export class SqbController {
     @Body() body: { confirm?: string; syncDay?: string },
   ) {
     if (!file?.buffer) throw new BadRequestException('请选择账单');
-    const { lines, skipped, duplicates, verified, settlement } = parseBill(
-      file.buffer,
-    );
+    const {
+      lines,
+      skipped,
+      duplicates,
+      verified,
+      settlement,
+      stores,
+      missingStore,
+    } = parseBill(file.buffer);
+    if (
+      body.syncDay &&
+      process.env.SQB_STORE_NO &&
+      (missingStore ||
+        stores.length !== 1 ||
+        stores[0] !== process.env.SQB_STORE_NO)
+    )
+      throw new BadRequestException('流水门店与配置不一致');
     const days = [...new Set(lines.map((b) => b.day))].sort();
     if (days.length > 31) throw new BadRequestException('单次最多导入 31 天');
     if (
@@ -193,6 +295,7 @@ export class SqbController {
     ]);
     return {
       day,
+      syncMode: syncMode(),
       ...total(lines),
       count: lines.length,
       rows: matchBills(day, lines as unknown as Bill[], receipts, decisions),

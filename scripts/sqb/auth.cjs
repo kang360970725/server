@@ -5,6 +5,16 @@ const transactions = origin + '/s-upay/transaction';
 const policy = 'https://www.shouqianba.com/privacy.html';
 
 function credentials() {
+  if (process.platform === 'linux') {
+    const {
+      SQB_USERNAME: account,
+      SQB_PASSWORD: password,
+      SQB_PRIVACY_ACCEPTED,
+    } = process.env;
+    if (!account || !password || SQB_PRIVACY_ACCEPTED !== policy)
+      throw Error('未配置商户凭据或未确认隐私政策');
+    return { account, password };
+  }
   try {
     const data = JSON.parse(
       execFileSync(
