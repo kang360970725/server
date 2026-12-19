@@ -13,7 +13,10 @@ export const identity = (day: string, r: Row) =>
     : 'B:' + r.bill?.key);
 export const openRows = (rows: Row[]) =>
   rows.filter(
-    (r) => !['matched', 'reviewed', 'offset', 'recovered'].includes(r.status),
+    (r) =>
+      !['matched', 'reviewed', 'offset', 'recovered', 'grouped'].includes(
+        r.status,
+      ),
   );
 export type Evidence = { day: string; keys: string[] };
 export function proof(
@@ -79,6 +82,17 @@ export function reviewedRows(rows: Row[], events: SqbFollowUp[]) {
     ) {
       r.status = 'recovered';
     } else if (!r.bill || !r.receipt || delta(r) !== 0) r.status = 'changed';
+  }
+  for (const e of events.filter((e) => e.action === 'bundle')) {
+    const { members } = e.snapshot as unknown as { members: Row[] };
+    const group = members.map((m) =>
+      rows.find((r) => r.decision && identity(e.day, r) === identity(e.day, m)),
+    );
+    if (
+      group.every((r, i) => r && delta(r) === delta(members[i])) &&
+      group.reduce((n, r) => n + delta(r), 0) === 0
+    )
+      for (const r of group) r.status = 'grouped';
   }
   return rows;
 }

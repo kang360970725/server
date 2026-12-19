@@ -1,3 +1,4 @@
+import { analyse } from './sqb-analysis';
 import type { SqbFollowUp } from '@prisma/client';
 import {
   delta,
@@ -440,7 +441,10 @@ export class SqbController {
     ]);
     const verified = decisions.length
       ? await this.db.sqbFollowUp.findMany({
-          where: { action: 'verified', OR: [{ day }, { paidDay: day }] },
+          where: {
+            action: { in: ['verified', 'bundle'] },
+            OR: [{ day }, { paidDay: day }],
+          },
         })
       : [];
     return {
@@ -516,6 +520,146 @@ export class SqbController {
     return data.count ? reconcileSaved(this.db, data.rows) : [];
   }
 
+  @Post('analysis')
+  @Permissions(view, manage)
+  async analysis(@Body() { day }: { day: string }) {
+    const range = validateDay(day);
+    const rows = await this.checked(day);
+    if (!rows.length) throw new ConflictException('请先保存该日账单');
+    const ids = [
+      ...new Set(rows.map((r) => r.receipt?.orderId).filter(Boolean)),
+    ];
+    const [meta, days, events] = await Promise.all([
+      this.db.order.findMany({
+        where: { id: { in: ids } },
+        select: {
+          id: true,
+          customerGameId: true,
+          openedAt: true,
+          projectSnapshot: true,
+        },
+      }),
+      this.db.sqbStatementLine.groupBy({
+        by: ['day'],
+        where: {
+          day: {
+            not: day,
+            gte: shanghaiReceiptDay(new Date(+range.startAt - 7 * 86400000)),
+            lte: shanghaiReceiptDay(new Date(+range.startAt + 7 * 86400000)),
+          },
+        },
+        orderBy: { day: 'desc' },
+      }),
+      this.db.sqbFollowUp.findMany({
+        where: { OR: [{ day }, { paidDay: day }], action: 'reported' },
+        select: { caseId: true, reference: true, paidDay: true },
+      }),
+    ]);
+    const adjacent: Row[] = [];
+    for (const d of days) adjacent.push(...(await this.checked(d.day)));
+    const locked = new Set(events.map((e) => e.caseId));
+    for (const r of rows)
+      if (
+        r.bill &&
+        events.some(
+          (e) => e.paidDay === day && r.bill.refs.includes(e.reference),
+        )
+      )
+        locked.add(identity(day, r));
+    return analyse(
+      day,
+      rows,
+      meta,
+      adjacent,
+      locked,
+      await firstDispatches(this.db, rows),
+    );
+  }
+
+  @Post('confirm-group')
+  @Permissions(manage)
+  async confirmGroup(
+    @Req() req: Actor,
+    @Body()
+    body: { day: string; id: string; references: string[]; note: string },
+  ) {
+    const { day, id, references } = body;
+    const note = typeof body.note === 'string' ? body.note.trim() : '';
+    if (
+      !note ||
+      note.length > 160 ||
+      !Array.isArray(references) ||
+      !references.every((r) => typeof r === 'string' && !!r.trim()) ||
+      typeof id !== 'string'
+    )
+      throw new BadRequestException('请填写核查依据及每笔收钱吧流水号');
+    const result = await this.analysis({ day });
+    const card = result.cards.find((c) => c.id === id);
+    if (!card?.confirmable || card.difference !== 0)
+      throw new ConflictException('组合已变化、存在差额或已被占用，请重新分析');
+    const refs = references.map((s) => s.trim());
+    if (
+      new Set(refs).size !== card.bills.length ||
+      refs.length !== card.bills.length ||
+      !card.bills.every((b) => refs.includes(b.refs[0]))
+    )
+      throw new ConflictException('请逐笔核实收钱吧主流水号');
+    const operatorId = req.user.userId;
+    const members: Row[] = [
+      ...card.orders.map((receipt) => ({ receipt, status: 'systemOnly' })),
+      ...card.bills.map((bill) => ({ bill, status: 'billOnly' })),
+    ];
+    const reason = '组合核验 ' + id.slice(0, 10) + ' · ' + note;
+    try {
+      await this.db.$transaction(
+        async (tx) => {
+          const claims = await tx.sqbFollowUp.findMany({
+            where: {
+              action: 'reported',
+              OR: [
+                { caseId: { in: members.map((m) => identity(day, m)) } },
+                {
+                  paidDay: day,
+                  reference: { in: card.bills.flatMap((b) => b.refs) },
+                },
+              ],
+            },
+          });
+          if (claims.length)
+            throw new ConflictException('已进入补收核验，请刷新');
+          await tx.sqbReview.createMany({
+            data: members.map((r) => ({
+              day,
+              receiptId: r.receipt?.id || null,
+              lineKey: r.bill?.key || null,
+              reason,
+              operatorId,
+            })),
+          });
+          await tx.sqbFollowUp.create({
+            data: {
+              day,
+              caseId: 'bundle:' + id,
+              version: 1,
+              operatorId,
+              action: 'bundle',
+              note,
+              snapshot: JSON.parse(
+                JSON.stringify({ members, kind: card.kind }),
+              ),
+            },
+          });
+        },
+        { isolationLevel: 'Serializable' },
+      );
+    } catch (e) {
+      if (['P2002', 'P2034'].includes(e.code))
+        throw new ConflictException('流水或订单已被其他人处理，请刷新');
+      throw e;
+    }
+    return { success: true };
+  }
+
   @Post('backlog')
   @Permissions(view, manage)
   async backlog(@Body() body: { day: string }) {
@@ -533,6 +677,7 @@ export class SqbController {
     const history = new Map<string, SqbFollowUp[]>();
     const recalc = new Set([body.day, ...reviews.map((r) => r.day)]);
     for (const e of events) {
+      if (e.action === 'bundle') continue;
       if (e.action === 'sync' || e.action === 'upload') {
         const snapshot = e.snapshot as unknown as {
           rows: Row[];
@@ -592,6 +737,7 @@ export class SqbController {
         last.action === 'reported' ||
         (current?.status !== 'reviewed' &&
           current?.status !== 'matched' &&
+          current?.status !== 'grouped' &&
           current?.status !== 'recovered')
       )
         items.set(id, {
@@ -794,9 +940,10 @@ export class SqbController {
       if (
         !row ||
         row.status === 'recovered' ||
+        row.decision?.reason.startsWith('组合核验 ') ||
         row.decision?.reason.startsWith('补收核验 ')
       )
-        throw new ConflictException('已核验的补收不可撤销');
+        throw new ConflictException('已核验的组合或补收不可单笔撤销');
       return this.db.sqbReview.deleteMany({ where: { day, id: undo } });
     }
     const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
@@ -804,6 +951,7 @@ export class SqbController {
       !reason ||
       reason.length > 200 ||
       reason.startsWith('补收核验 ') ||
+      reason.startsWith('组合核验 ') ||
       !lineKey ||
       !receiptId
     )
