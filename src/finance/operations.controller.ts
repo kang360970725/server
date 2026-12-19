@@ -157,6 +157,13 @@ export class OperationsController {
       where: { day },
       orderBy: { version: 'desc' },
     });
+    if (
+      await this.db.sqbStatementLine.findFirst({
+        where: { day },
+        select: { key: true },
+      })
+    )
+      throw new ConflictException('该日已有收钱吧流水，请在逐笔对账中核查');
     if (b.version !== (previous?.version ?? 0))
       throw new ConflictException('当天记录已变更，请刷新后重试');
     return unique(

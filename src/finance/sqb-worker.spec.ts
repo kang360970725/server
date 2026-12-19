@@ -29,7 +29,13 @@ describe('scheduled statements', () => {
     const db = {
       order: { findMany: jest.fn().mockResolvedValue([]) },
       financeDailyReceipt: { findFirst: jest.fn(), create: jest.fn() },
+      sqbFollowUp: {
+        create: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      sqbReview: { findMany: jest.fn().mockResolvedValue([]) },
       sqbStatementLine: {
+        count: jest.fn(),
         findMany: jest.fn().mockResolvedValue([]),
         findFirst: jest.fn(),
         createMany: jest.fn(),
@@ -56,6 +62,80 @@ describe('scheduled statements', () => {
     );
     expect(db.$transaction).not.toHaveBeenCalled();
   });
+  it('saves only confirmed previews, reloads the difference and ignores retries', async () => {
+    const { db, c } = setup();
+    const preview = await c.sync(actor, { day, mode: 'preview' });
+    const confirm = {
+      day,
+      mode: 'confirmPreview',
+      confirmation: preview.confirmation,
+    };
+    expect(preview.confirmation).toHaveLength(64);
+    await expect(c.sync({ user: { userId: 8 } }, confirm)).rejects.toThrow(
+      '重新试算',
+    );
+    expect(db.$transaction).not.toHaveBeenCalled();
+    db.sqbStatementLine.findMany.mockImplementation(
+      async () => db.sqbStatementLine.createMany.mock.calls[0]?.[0].data || [],
+    );
+    db.sqbStatementLine.count.mockResolvedValue(1);
+    expect(await c.sync(actor, confirm)).toMatchObject({ added: 1 });
+    expect(await c.list({ day })).toMatchObject({
+      count: 1,
+      difference: 1234,
+      rows: [{ status: 'billOnly' }],
+    });
+    expect(await c.sync(actor, confirm)).toMatchObject({ added: 0 });
+    expect(db.sqbStatementLine.createMany).toHaveBeenCalledTimes(1);
+    expect(db.financeDailyReceipt.create).toHaveBeenCalledTimes(1);
+  });
+  it('shows statement net less system net and retains the actual gap after review', async () => {
+    const { db } = setup();
+    const c = new SqbController(
+      db as any,
+      {
+        dashboardReconciliation: async () => ({
+          data: {
+            rows: [
+              {
+                detailRows: [
+                  {
+                    receiptId: 'ORDER:1',
+                    channel: 'MANUAL',
+                    paidAmount: 12425,
+                    paymentTime: day + 'T12:00:00+08:00',
+                    kind: 'INITIAL',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      } as any,
+    );
+    db.sqbStatementLine.findMany.mockResolvedValue([
+      {
+        key: 'b',
+        day,
+        time: day + ' 14:00:00',
+        cents: 1165800,
+        refs: ['b'],
+        fee: 0,
+      },
+    ]);
+    expect(await c.list({ day })).toMatchObject({ difference: -76700 });
+    db.sqbReview.findMany.mockResolvedValue([
+      {
+        id: 1,
+        lineKey: 'b',
+        receiptId: null,
+        reason: '凭证待复核',
+        operatorId: 7,
+      },
+    ]);
+    expect(await c.list({ day })).toMatchObject({ difference: -76700 });
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
   it('skips existing daily bills, imports only the missing day and marks scheduled provenance', async () => {
     const { db, c } = setup();
     process.env.SQB_SYNC_FROM = day;
@@ -64,7 +144,16 @@ describe('scheduled statements', () => {
     db.sqbStatementLine.findMany
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([{ cents: 1234, fee: 5 }]);
+      .mockResolvedValueOnce([
+        {
+          day,
+          time: day + ' 00:02:00',
+          key: 'a',
+          refs: ['000123'],
+          cents: 1234,
+          fee: 5,
+        },
+      ]);
     await c.scheduledSync();
     expect(worker.getStatement).toHaveBeenCalledTimes(1);
     expect(db.financeDailyReceipt.create).toHaveBeenCalledWith({

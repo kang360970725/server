@@ -9,7 +9,10 @@ type Point = { index: number; at: number; key: string };
 const chronological = (a: Point, b: Point) =>
   a.at - b.at || a.key.localeCompare(b.key);
 
-export async function firstDispatches(db: PrismaService, rows: Rows) {
+export async function firstDispatches(
+  db: Pick<PrismaService, 'orderDispatch'>,
+  rows: Rows,
+) {
   const ids = [
     ...new Set(
       rows.flatMap(({ receipt: r, status }) =>

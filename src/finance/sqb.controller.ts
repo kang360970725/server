@@ -1,3 +1,14 @@
+import type { SqbFollowUp } from '@prisma/client';
+import {
+  delta,
+  identity,
+  openRows,
+  proof,
+  reviewedRows,
+  type Row,
+  type Evidence,
+} from './sqb-follow';
+import { reconcileSaved, previousUnpaid } from './sqb-reconcile';
 import { firstDispatches } from './sqb-offset';
 import { contextOrders, explainTrial } from './sqb-trial';
 import { Cron } from '@nestjs/schedule';
@@ -84,13 +95,29 @@ export class SqbController {
 
   @Post('sync')
   @Permissions(manage)
-  async sync(@Req() req: Actor, @Body() body: { day: string; mode: string }) {
+  async sync(
+    @Req() req: Actor,
+    @Body() body: { day: string; mode: string; confirmation?: string },
+  ) {
+    if (body.mode === 'confirmPreview') {
+      if (
+        syncMode() !== 'preview' ||
+        typeof body.confirmation !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(body.confirmation)
+      )
+        throw new ConflictException('请重新抓取试算后确认保存');
+      return this.collect(body.day, req.user.userId, body.confirmation);
+    }
     if (body.mode !== syncMode())
       throw new ConflictException('同步配置已变化，请刷新');
     return this.collect(body.day, req.user.userId);
   }
 
-  private async collect(day: string, operatorId: number) {
+  private async collect(
+    day: string,
+    operatorId: number,
+    confirmation?: string,
+  ) {
     const mode = syncMode();
     if (mode === 'off') throw new BadRequestException('采集未启用');
     const age = Date.now() - validateDay(day).startAt.getTime();
@@ -116,17 +143,29 @@ export class SqbController {
             preview.duplicates)
       )
         throw new ConflictException('部分流水重复或不完整，请人工核对');
+      if (
+        confirmation &&
+        preview.count &&
+        confirmation !== preview.confirmation
+      )
+        throw new ConflictException('流水或系统记录已变化，请重新试算后保存');
       const added =
-        mode === 'import' && preview.count
+        (mode === 'import' || !!confirmation) && preview.count
           ? (
-              await this.upload(actor, file, {
-                syncDay: day,
-                confirm: preview.token,
-              })
+              await this.parseUpload(
+                actor,
+                file,
+                {
+                  syncDay: day,
+                  confirm: preview.token,
+                },
+                true,
+              )
             ).count
           : 0;
       const details =
         mode === 'preview' &&
+        !confirmation &&
         operatorId > 0 &&
         preview.count &&
         'trial' in preview &&
@@ -141,6 +180,17 @@ export class SqbController {
         day,
         mode,
         details,
+        confirmation: details ? preview.confirmation : undefined,
+        previous:
+          details && 'trial' in preview && preview.trial
+            ? await previousUnpaid(
+                this.db,
+                day,
+                preview.trial.difference,
+                preview.trial.rows,
+                details.offsets,
+              )
+            : undefined,
         added,
         count: preview.count + preview.duplicates,
         net: preview.count ? preview.gross - preview.refund : null,
@@ -228,6 +278,7 @@ export class SqbController {
       .update(JSON.stringify(fresh.map((r) => r.key)))
       .digest('hex');
     const summary = {
+      confirmation: undefined as string | undefined,
       token,
       days,
       skipped,
@@ -243,6 +294,19 @@ export class SqbController {
       const receipts = await this.receipts(days[0]);
       const local = receipts.filter((r) => r.time.startsWith(days[0]));
       const rows = matchBills(days[0], lines, receipts, []);
+      // Cloud exports may regenerate workbook metadata. Compare the actual ledger entries.
+      if (internal)
+        summary.confirmation = createHash('sha256')
+          .update(
+            JSON.stringify([
+              req.user.userId,
+              days[0],
+              stores,
+              lines.map((l) => [l.key, l.cents, l.time, l.fee, l.refs]).sort(),
+              local.map((r) => [r.id, r.cents, r.time]).sort(),
+            ]),
+          )
+          .digest('hex');
       return {
         ...summary,
         trial: {
@@ -266,6 +330,9 @@ export class SqbController {
     if (body.confirm !== token || !fresh.length)
       throw new ConflictException('预览已过期或没有可导入的交易，请重新预览');
     const operatorId = req.user.userId;
+    const inputs = new Map<string, Receipt[]>();
+    for (const day of new Set(fresh.map((l) => l.day)))
+      inputs.set(day, await this.receipts(day));
     try {
       await this.db.$transaction(
         async (tx) => {
@@ -285,12 +352,40 @@ export class SqbController {
           for (const day of new Set(fresh.map((r) => r.day))) {
             const all = await tx.sqbStatementLine.findMany({
               where: { day },
-              select: { cents: true, fee: true },
+              orderBy: { time: 'desc' },
             });
             const sums = total(all);
+            const decisions = await tx.sqbReview.findMany({ where: { day } });
+            const rows = await reconcileSaved(
+              tx,
+              matchBills(
+                day,
+                all as unknown as Bill[],
+                inputs.get(day)!,
+                decisions,
+              ),
+            );
             const prev = await tx.financeDailyReceipt.findFirst({
               where: { day },
               orderBy: { version: 'desc' },
+            });
+            await tx.sqbFollowUp.create({
+              data: {
+                caseId: 'day:' + day,
+                day,
+                version: (prev?.version || 0) + 1,
+                action: internal ? 'sync' : 'upload',
+                operatorId,
+                note: '',
+                snapshot: JSON.parse(
+                  JSON.stringify({
+                    rows: openRows(rows),
+                    keys: internal
+                      ? fresh.filter((l) => l.day === day).map((l) => l.key)
+                      : [],
+                  }),
+                ),
+              },
             });
             await tx.financeDailyReceipt.create({
               data: {
@@ -317,6 +412,23 @@ export class SqbController {
   @Post('list')
   @Permissions(view, manage)
   async list(@Body() { day }: { day: string }) {
+    const data = await this.rawList(day);
+    if (!data.count) return data;
+    const rows = await reconcileSaved(this.db, data.rows);
+    const difference =
+      data.gross -
+      data.refund -
+      rows.reduce((sum, r) => sum + (r.receipt?.cents || 0), 0);
+    return {
+      ...data,
+      rows,
+      difference,
+      previous: await previousUnpaid(this.db, day, difference, rows),
+      context: openRows(rows).length ? await contextOrders(this.db, day) : [],
+    };
+  }
+
+  private async rawList(day: string) {
     validateDay(day);
     const [lines, decisions, receipts] = await Promise.all([
       this.db.sqbStatementLine.findMany({
@@ -326,12 +438,20 @@ export class SqbController {
       this.db.sqbReview.findMany({ where: { day } }),
       this.receipts(day),
     ]);
+    const verified = decisions.length
+      ? await this.db.sqbFollowUp.findMany({
+          where: { action: 'verified', OR: [{ day }, { paidDay: day }] },
+        })
+      : [];
     return {
       day,
       syncMode: syncMode(),
       ...total(lines),
       count: lines.length,
-      rows: matchBills(day, lines as unknown as Bill[], receipts, decisions),
+      rows: reviewedRows(
+        matchBills(day, lines as unknown as Bill[], receipts, decisions),
+        verified,
+      ),
     };
   }
 
@@ -391,6 +511,267 @@ export class SqbController {
       }));
   }
 
+  private async checked(day: string) {
+    const data = await this.rawList(day);
+    return data.count ? reconcileSaved(this.db, data.rows) : [];
+  }
+
+  @Post('backlog')
+  @Permissions(view, manage)
+  async backlog(@Body() body: { day: string }) {
+    validateDay(body.day);
+    const [days, reviews, events] = await Promise.all([
+      this.db.sqbStatementLine.groupBy({
+        by: ['day'],
+        orderBy: { day: 'asc' },
+      }),
+      this.db.sqbReview.groupBy({ by: ['day'] }),
+      this.db.sqbFollowUp.findMany({ orderBy: { version: 'asc' } }),
+    ]);
+    const snapshots = new Map<string, Row[]>(),
+      cloud = new Map<string, Evidence>();
+    const history = new Map<string, SqbFollowUp[]>();
+    const recalc = new Set([body.day, ...reviews.map((r) => r.day)]);
+    for (const e of events) {
+      if (e.action === 'sync' || e.action === 'upload') {
+        const snapshot = e.snapshot as unknown as {
+          rows: Row[];
+          keys: string[];
+        };
+        snapshots.set(e.day, snapshot.rows);
+        if (e.action === 'sync')
+          cloud.set(e.day, { day: e.day, keys: snapshot.keys });
+      } else {
+        const group = history.get(e.caseId) || [];
+        group.push(e);
+        history.set(e.caseId, group);
+        recalc.add(e.day);
+        if (e.paidDay) recalc.add(e.paidDay);
+      }
+    }
+    const byDay = new Map<string, Row[]>();
+    for (const { day } of days) {
+      const snapshot = snapshots.get(day);
+      byDay.set(
+        day,
+        snapshot && !recalc.has(day) ? snapshot : await this.checked(day),
+      );
+    }
+    const items = new Map<string, { day: string; row: Row; stale?: boolean }>();
+    for (const [day, rows] of byDay) {
+      for (const row of openRows(rows))
+        items.set(identity(day, row), { day, row });
+    }
+    // Keep the original discrepancy visible if its order disappeared or only
+    // a heuristic time pairing has since become available.
+    for (const [day, pending] of snapshots) {
+      if (!recalc.has(day)) continue;
+      const live = byDay.get(day) || [];
+      for (const row of pending) {
+        const id = identity(day, row);
+        if (items.has(id)) continue;
+        const current = live.find((r) =>
+          row.receipt ? identity(day, r) === id : r.bill?.key === row.bill?.key,
+        );
+        if (!current || (current.status === 'offset' && delta(row) !== 0))
+          items.set(id, { day, row, stale: true });
+      }
+    }
+    for (const [id, steps] of history) {
+      const last = steps[steps.length - 1];
+      if (last.action === 'verified' || items.has(id)) continue;
+      const prior = last.snapshot as unknown as Row;
+      const current = byDay
+        .get(last.day)
+        ?.find((r) =>
+          prior.receipt
+            ? identity(last.day, r) === id
+            : r.bill?.key === prior.bill?.key,
+        );
+      if (
+        last.action === 'reported' ||
+        (current?.status !== 'reviewed' &&
+          current?.status !== 'matched' &&
+          current?.status !== 'recovered')
+      )
+        items.set(id, {
+          day: last.day,
+          row: last.snapshot as unknown as Row,
+          stale: true,
+        });
+    }
+    return {
+      archive: [...history].flatMap(([caseId, steps]) => {
+        const last = steps[steps.length - 1];
+        if (items.has(caseId)) return [];
+        return [
+          {
+            caseId,
+            day: last.day,
+            row: last.snapshot as unknown as Row,
+            closed: true,
+            steps: steps.map(({ snapshot, ...step }) => step),
+          },
+        ];
+      }),
+      items: [...items].map(([caseId, { day, row, stale }]) => {
+        const steps = history.get(caseId) || [],
+          last = steps[steps.length - 1];
+        let evidence: Bill | undefined, warning: string | undefined;
+        if (stale) warning = '原记录有变化，请回到交易日核查';
+        else if (last?.action === 'reported' && last.paidDay) {
+          try {
+            evidence = proof(
+              last,
+              row,
+              byDay.get(last.paidDay) || [],
+              cloud.get(last.paidDay),
+            );
+          } catch (e) {
+            if (!(e instanceof ConflictException)) throw e;
+            warning = e.message;
+          }
+        }
+        return {
+          caseId,
+          day,
+          row,
+          stale,
+          warning,
+          evidence,
+          steps: steps.map(({ snapshot, ...step }) => step),
+        };
+      }),
+    };
+  }
+
+  @Post('follow')
+  @Permissions(manage)
+  async follow(
+    @Req() req: Actor,
+    @Body()
+    body: {
+      day: string;
+      caseId: string;
+      version: number;
+      note: string;
+      action: string;
+      reference?: string;
+      paidDay?: string;
+      key?: string;
+    },
+  ) {
+    const { day, caseId, version, action } = body,
+      operatorId = req.user.userId;
+    validateDay(day);
+    const note = typeof body.note === 'string' ? body.note.trim() : '';
+    if (
+      !note ||
+      note.length > 200 ||
+      !['investigate', 'reported', 'verified'].includes(action) ||
+      typeof caseId !== 'string' ||
+      !Number.isSafeInteger(version) ||
+      version < 0
+    )
+      throw new BadRequestException('请选择处理方式并填写核查依据');
+    const source = openRows(await this.checked(day)).find(
+      (r) => identity(day, r) === caseId,
+    );
+    if (!source) throw new ConflictException('原记录已变化，请刷新');
+    const last = await this.db.sqbFollowUp.findFirst({
+      where: { caseId },
+      orderBy: { version: 'desc' },
+    });
+    if ((last?.version || 0) !== version || last?.action === 'verified')
+      throw new ConflictException('处理记录已更新，请刷新');
+    let paidDay: string | null = null,
+      reference: string | null = null,
+      bill: Bill | undefined;
+    if (last?.action === 'reported' && action === 'investigate')
+      throw new ConflictException('补收待核验，请修正补收凭证或继续等待同步');
+    if (action === 'reported') {
+      paidDay = body.paidDay || '';
+      validateDay(paidDay);
+      reference =
+        typeof body.reference === 'string' ? body.reference.trim() : '';
+      if (
+        !source.receipt ||
+        source.receipt.cents <= 0 ||
+        source.decision ||
+        !['systemOnly', 'amount'].includes(source.status) ||
+        delta(source) >= 0 ||
+        paidDay <= day ||
+        !reference ||
+        reference.length > 128
+      )
+        throw new BadRequestException(
+          '请核实漏收记录，填写后续补收日期和完整流水号',
+        );
+    }
+    if (action === 'verified') {
+      if (!last?.paidDay || last.action !== 'reported')
+        throw new ConflictException('请先登记补收');
+      paidDay = last.paidDay;
+      reference = last.reference;
+      const sync = await this.db.sqbFollowUp.findFirst({
+        where: { day: paidDay, action: 'sync' },
+      });
+      bill = proof(
+        last,
+        source,
+        await this.checked(paidDay),
+        sync
+          ? { day: paidDay, keys: (sync.snapshot as unknown as Evidence).keys }
+          : undefined,
+      );
+      if (bill.key !== body.key) throw new ConflictException('核验流水已变化');
+    }
+    try {
+      await this.db.$transaction(async (tx) => {
+        if (bill) {
+          const reason = '补收核验 ' + day + ' → ' + paidDay + ' ' + reference;
+          await tx.sqbReview.createMany({
+            data: [
+              {
+                day,
+                lineKey: source.bill?.key || null,
+                receiptId: source.receipt!.id,
+                reason,
+                operatorId,
+              },
+              {
+                day: paidDay!,
+                lineKey: bill.key,
+                receiptId: null,
+                reason,
+                operatorId,
+              },
+            ],
+          });
+        }
+        await tx.sqbFollowUp.create({
+          data: {
+            caseId,
+            day,
+            version: version + 1,
+            action,
+            operatorId,
+            note,
+            paidDay,
+            reference,
+            verifiedKey: bill?.key,
+            snapshot: JSON.parse(JSON.stringify(source)),
+          },
+        });
+      });
+    } catch (e) {
+      if (e.code === 'P2002')
+        throw new ConflictException('该流水已占用或记录已变化，请刷新');
+      throw e;
+    }
+    return { success: true };
+  }
+
   @Post('review')
   @Permissions(manage)
   async review(
@@ -401,17 +782,34 @@ export class SqbController {
       lineKey?: string;
       receiptId?: string;
       reason: string;
+      reference?: string;
       undo?: number;
     },
   ) {
     const { day, lineKey, receiptId, undo } = body;
     validateDay(day);
-    if (Number.isSafeInteger(undo) && undo > 0)
+    if (Number.isSafeInteger(undo) && undo > 0) {
+      const data = await this.rawList(day);
+      const row = data.rows.find((r) => r.decision?.id === undo);
+      if (
+        !row ||
+        row.status === 'recovered' ||
+        row.decision?.reason.startsWith('补收核验 ')
+      )
+        throw new ConflictException('已核验的补收不可撤销');
       return this.db.sqbReview.deleteMany({ where: { day, id: undo } });
+    }
     const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
-    if (!reason || reason.length > 200 || (!lineKey && !receiptId))
+    if (
+      !reason ||
+      reason.length > 200 ||
+      reason.startsWith('补收核验 ') ||
+      !lineKey ||
+      !receiptId
+    )
       throw new BadRequestException('请选择记录并填写处理原因');
-    const { rows } = await this.list({ day });
+    const { rows, count } = await this.rawList(day);
+    if (!count) throw new ConflictException('请先同步收钱吧流水再核查');
     const bill =
       lineKey &&
       rows.find(
@@ -428,11 +826,22 @@ export class SqbController {
       (receiptId && !system) ||
       (bill?.receipt && bill !== system) ||
       (system?.bill && bill !== system) ||
-      (bill &&
-        system &&
-        Math.sign(bill.bill.cents) !== Math.sign(system.receipt.cents))
+      (bill && system && bill.bill.cents !== system.receipt.cents)
     )
-      throw new ConflictException('流水已变更或收支方向不符，请刷新');
+      throw new ConflictException(
+        '仅可关联同额且未占用的真实流水和系统订单，请刷新',
+      );
+    if (
+      typeof body.reference !== 'string' ||
+      !bill.bill.refs.includes(body.reference.trim())
+    )
+      throw new ConflictException('请按付款凭证核实完整流水号');
+    const pending = await this.db.sqbFollowUp.findFirst({
+      where: { caseId: identity(day, system) },
+      orderBy: { version: 'desc' },
+    });
+    if (pending?.action === 'reported' || pending?.action === 'verified')
+      throw new ConflictException('该订单已登记补收，须在跨日待核查中核验');
     try {
       return await this.db.sqbReview.create({
         data: {

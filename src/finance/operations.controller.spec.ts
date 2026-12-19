@@ -22,6 +22,7 @@ describe('cash book', () => {
         voucher: '',
       }),
     },
+    sqbStatementLine: { findFirst: async () => null },
     financeDailyReceipt: { findFirst: async () => ({ version: 1 }), create },
   } as any);
   const entry = {
@@ -62,6 +63,21 @@ describe('cash book', () => {
         reason: '重复',
       },
     });
+  });
+  it('protects imported days against hand edits', async () => {
+    const locked = new OperationsController({
+      financeDailyReceipt: { findFirst: async () => ({ version: 1 }), create },
+      sqbStatementLine: { findFirst: async () => ({ key: 'b' }) },
+    } as any);
+    await expect(
+      locked.daily(actor, {
+        day: '2025-01-01',
+        version: 1,
+        gross: 1,
+        refund: 0,
+      }),
+    ).rejects.toThrow('已有收钱吧流水');
+    expect(create).not.toHaveBeenCalled();
   });
   it('prevents stale edits and accepts an explicit zero', async () => {
     const day = { day: '2025-01-01', gross: 0, refund: 0 };

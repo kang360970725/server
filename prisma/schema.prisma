@@ -3142,3 +3142,20 @@ model SqbReview {
   @@index([day])
   @@map("sqb_reviews")
 }
+
+model SqbFollowUp {
+  caseId String @db.VarChar(150)
+  version Int
+  day String @db.Char(10)
+  action String @db.VarChar(16)
+  operatorId Int
+  note String @db.VarChar(200)
+  paidDay String? @db.Char(10)
+  reference String? @db.VarChar(128)
+  verifiedKey String? @unique @db.Char(64)
+  snapshot Json
+  createdAt DateTime @default(now())
+  @@id([caseId,version])
+  @@index([day])
+  @@map("sqb_follow_ups")
+}
