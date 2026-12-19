@@ -1,3 +1,5 @@
+import { firstDispatches } from './sqb-offset';
+import { contextOrders, explainTrial } from './sqb-trial';
 import { Cron } from '@nestjs/schedule';
 import { Logger } from '@nestjs/common';
 import { syncMode, getStatement } from './sqb-worker';
@@ -101,7 +103,12 @@ export class SqbController {
     try {
       const file = { buffer: await getStatement(day) };
       const actor = { user: { userId: operatorId } };
-      const preview = await this.upload(actor, file, { syncDay: day });
+      const preview = await this.parseUpload(
+        actor,
+        file,
+        { syncDay: day },
+        true,
+      );
       if (
         preview.duplicates &&
         (preview.count ||
@@ -118,13 +125,29 @@ export class SqbController {
               })
             ).count
           : 0;
+      const details =
+        mode === 'preview' &&
+        operatorId > 0 &&
+        preview.count &&
+        'trial' in preview &&
+        preview.trial
+          ? explainTrial(
+              preview.trial.rows,
+              await contextOrders(this.db, day),
+              await firstDispatches(this.db, preview.trial.rows),
+            )
+          : undefined;
       return {
         day,
         mode,
+        details,
         added,
         count: preview.count + preview.duplicates,
         net: preview.count ? preview.gross - preview.refund : null,
-        trial: 'trial' in preview ? preview.trial : undefined,
+        trial:
+          'trial' in preview && preview.trial
+            ? { ...preview.trial, rows: undefined }
+            : undefined,
       };
     } finally {
       this.syncing = false;
@@ -142,6 +165,15 @@ export class SqbController {
     @Req() req: Actor,
     @UploadedFile() file: { buffer: Buffer },
     @Body() body: { confirm?: string; syncDay?: string },
+  ) {
+    return this.parseUpload(req, file, body, false);
+  }
+
+  private async parseUpload(
+    req: Actor,
+    file: { buffer: Buffer },
+    body: { confirm?: string; syncDay?: string },
+    internal: boolean,
   ) {
     if (!file?.buffer) throw new BadRequestException('请选择账单');
     const {
@@ -214,6 +246,7 @@ export class SqbController {
       return {
         ...summary,
         trial: {
+          rows: internal ? rows : undefined,
           systemCount: local.length,
           systemNet: local.reduce((a, r) => a + r.cents, 0),
           difference:
@@ -331,6 +364,11 @@ export class SqbController {
       )
       .map((r) => ({
         id: r.receiptId,
+        kind: r.kind,
+        channelLabel: r.channelLabel,
+        orderStatus: r.orderStatus,
+        refundStatus: r.refundStatus,
+        orderId: r.orderId,
         serial: r.autoSerial,
         staff: r.dispatcherLabel,
         time: new Date(Date.parse(r.paymentTime) + 28800000)

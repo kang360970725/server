@@ -200,3 +200,54 @@ describe('daily sync safety', () => {
     expect(createMany).not.toHaveBeenCalled();
   });
 });
+
+describe('hourly reconciliation across receipts and accounting days', () => {
+  it('keeps the reviewed first payment when a supplement creates a snapshot', () => {
+    const rows = matchBills(
+      day,
+      [bill],
+      [
+        { ...receipt, id: 'INITIAL:1', kind: 'INITIAL' },
+        { ...receipt, id: 'SUPPLEMENT:1:2468', kind: 'SUPPLEMENT', refs: [] },
+      ],
+      [
+        {
+          id: 1,
+          lineKey: bill.key,
+          receiptId: 'ORDER:1',
+          reason: '已核对',
+          operatorId: 2,
+        },
+      ],
+    );
+    expect(rows.map((r) => [r.status, r.receipt?.kind])).toEqual([
+      ['reviewed', 'INITIAL'],
+      ['systemOnly', 'SUPPLEMENT'],
+    ]);
+  });
+  it('keeps next-day reference hits as hints even outside the 30 minute window', () => {
+    const rows = matchBills(
+      day,
+      [bill],
+      [{ ...receipt, time: '2025-01-02 00:01:00', cents: 1235 }],
+      [],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      status: 'candidate',
+      evidence: 'reference',
+      candidates: [{ delay: 86340 }],
+    });
+    expect(rows[0].receipt).toBeUndefined();
+  });
+  it('does not match a local duplicate reference if a neighbouring day also claims it', () => {
+    const rows = matchBills(
+      day,
+      [bill],
+      [receipt, { ...receipt, id: 'ORDER:2', time: '2024-12-31 23:59:00' }],
+      [],
+    );
+    expect(rows[0]).toMatchObject({ status: 'candidate', candidateCount: 2 });
+    expect(rows[1].status).toBe('systemOnly');
+  });
+});

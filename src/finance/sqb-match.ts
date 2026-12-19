@@ -2,6 +2,11 @@ import type { Bill } from './sqb-import';
 export type Receipt = {
   id: string;
   serial: string;
+  orderId?: number;
+  kind?: string;
+  channelLabel?: string;
+  orderStatus?: string;
+  refundStatus?: string;
   time: string;
   cents: number;
   refs: string[];
@@ -34,9 +39,16 @@ export function matchBills(
   const used = new Set<string>(),
     closed = new Set<string>();
   const local = receipts.filter((r) => r.time.startsWith(day));
+  // A first supplement moves the initial receipt from Order to OrderReceipt.
+  // Keep earlier manual reviews attached without rewriting their stored IDs.
+  const receiptKey = (id: string) => id.replace(/^INITIAL:(\d+)$/, 'ORDER:$1');
   for (const decision of decisions) {
     const bill = bills.find((b) => b.key === decision.lineKey),
-      receipt = local.find((r) => r.id === decision.receiptId);
+      receipt = local.find(
+        (r) =>
+          !used.has(r.id) &&
+          receiptKey(r.id) === receiptKey(decision.receiptId || ''),
+      );
     if (bill) closed.add(bill.key);
     if (receipt) used.add(receipt.id);
     results.push({
@@ -44,16 +56,16 @@ export function matchBills(
       receipt,
       decision,
       status:
-        decision.lineKey &&
-        decision.receiptId &&
-        (!bill || !receipt || bill.cents !== receipt.cents)
+        (decision.lineKey && !bill) ||
+        (decision.receiptId && !receipt) ||
+        (bill && receipt && bill.cents !== receipt.cents)
           ? 'changed'
           : 'reviewed',
     });
   }
   const available = local.filter((r) => !used.has(r.id));
   const index = new Map<string, Receipt[]>();
-  for (const r of available)
+  for (const r of receipts.filter((item) => !used.has(item.id)))
     for (const ref of new Set(r.refs)) {
       const key = Math.sign(r.cents) + ':' + ref;
       index.set(key, [...(index.get(key) || []), r]);
@@ -76,7 +88,11 @@ export function matchBills(
     for (const r of set) counts.set(r.id, (counts.get(r.id) || 0) + 1);
   for (const [i, bill] of pending.entries()) {
     const receipt = hits[i][0];
-    if (hits[i].length === 1 && counts.get(receipt.id) === 1) {
+    if (
+      hits[i].length === 1 &&
+      counts.get(receipt.id) === 1 &&
+      receipt.time.startsWith(day)
+    ) {
       used.add(receipt.id);
       results.push({
         bill,
@@ -87,8 +103,7 @@ export function matchBills(
   }
   const claims = new Map<string, number>();
   const suggestions = pending.map((bill, i) => {
-    if (hits[i].length === 1 && counts.get(hits[i][0].id) === 1)
-      return undefined;
+    if (hits[i].length === 1 && used.has(hits[i][0].id)) return undefined;
     const at = seconds(bill.time);
     const pool = hits[i].length ? hits[i] : byAmount.get(bill.cents) || [];
     const ranked = pool

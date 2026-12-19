@@ -27,6 +27,7 @@ describe('scheduled statements', () => {
   });
   function setup() {
     const db = {
+      order: { findMany: jest.fn().mockResolvedValue([]) },
       financeDailyReceipt: { findFirst: jest.fn(), create: jest.fn() },
       sqbStatementLine: {
         findMany: jest.fn().mockResolvedValue([]),
@@ -47,6 +48,7 @@ describe('scheduled statements', () => {
     expect(await c.sync(actor, { day, mode: 'preview' })).toMatchObject({
       added: 0,
       net: 1234,
+      details: { amounts: [{ cents: 1234, difference: 1234 }] },
     });
     process.env.SQB_STORE_NO = '002';
     await expect(c.sync(actor, { day, mode: 'preview' })).rejects.toThrow(
