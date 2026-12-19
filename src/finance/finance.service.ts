@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { Injectable } from '@nestjs/common';
 import { ReceiptItem, receiptRange, reconcileReceipts } from './receipt-reconciliation';
 import { PrismaService } from '../prisma/prisma.service';
@@ -749,12 +750,12 @@ export class FinanceService {
         };
     }
 
-    async dashboardReconciliation(dto: { startDate?: string; endDate?: string }) {
+    async dashboardReconciliation(dto: { startDate?: string; endDate?: string }, transaction?: Prisma.TransactionClient) {
         const range = receiptRange(dto);
         const timeWhere = { gte: range.startAt, lt: range.endAt };
         // 同一数据库快照读取，避免补收事务提交时重复统计旧订单与新流水。
-        return this.prisma.$transaction(async (tx) => {
-            const [orders, snapshots, recharges, refunds] = await Promise.all([
+        const read = async (tx: Prisma.TransactionClient) => {
+            const [orders, snapshots, recharges, refunds, balances] = await Promise.all([
                 tx.order.findMany({
                     where: { paymentTime: timeWhere, isPaid: true, isGifted: false },
                     select: { id: true, autoSerial: true, orderSource: true, status: true, paidAmount: true, paymentTime: true,
@@ -777,6 +778,10 @@ export class FinanceService {
                         order: { select: { autoSerial: true, orderSource: true, status: true, dispatcherId: true,
                             dispatcher: { select: { name: true, userType: true } },
                             latestPayment: { select: { paymentNo: true, clientSn: true, providerSn: true, transactionId: true } } } } },
+                }),
+                tx.sqbFollowUp.findMany({
+                    where: { day: { gte: range.startDate, lte: range.endDate }, action: { in: ['balance_note','balance_credit'] } },
+                    select: { caseId: true, action: true, snapshot: true, operatorId: true },
                 }),
             ]);
             const snapshotOrderIds = [...new Set(snapshots.map((item) => Number(item.orderId)).filter(Boolean))];
@@ -829,12 +834,23 @@ export class FinanceService {
                     dispatcherId: s.dispatcherId, dispatcherName: s.dispatcherName, dispatcherUserType: s.dispatcherType,
                 });
             }
+            // A held balance is cash already received, but it is not spendable in a member wallet.
+            // After transfer only the settled recharge supplies the original receipt.
+            const posted = new Set(balances.filter(b => b.action === 'balance_credit').map(b => b.caseId));
+            for (const b of balances) {
+                if (b.action !== 'balance_note' || posted.has(b.caseId)) continue;
+                const {bill, balance} = b.snapshot as any;
+                items.push({ receiptId: 'CREDIT:' + bill.key, kind: 'BALANCE_NOTE', autoSerial: '留存 ' + bill.refs[0],
+                    paymentTime: new Date(bill.time.replace(' ', 'T') + '+08:00'), paidAmount: balance.cents / 100,
+                    channel: 'MANUAL', orderSource: 'SQB_BALANCE', dispatcherId: b.operatorId });
+            }
             for (const r of recharges) {
                 // 微信实付优先用回调总金额（分），防止测试支付把套餐面值计入收入。
                 const raw = r.notifyRaw as any;
                 const actualFen = r.channel !== 'MANUAL' ? raw?.amount?.total : undefined;
                 const paidAmount = Number.isFinite(actualFen) && actualFen >= 0 ? actualFen / 100 : Number(r.payAmount);
-                items.push({ receiptId: `RECHARGE:${r.id}`, kind: 'RECHARGE', autoSerial: r.rechargeNo,
+                const key = r.channel === 'MANUAL' && r.rechargeNo.startsWith('RC-SQB-') && raw?.sqbBalanceKey;
+                items.push({ receiptId: key ? 'CREDIT:' + key : `RECHARGE:${r.id}`, kind: 'RECHARGE', autoSerial: r.rechargeNo,
                     paymentTime: r.paidAt!, paidAmount, channel: r.channel, orderSource: 'MEMBER_RECHARGE',
                     transactionId: r.transactionId,
                     dispatcherId: r.operatorId });
@@ -853,7 +869,8 @@ export class FinanceService {
             }
             return { success: true, data: { range: { startDate: range.startDate, endDate: range.endDate },
                 ...reconcileReceipts(items) } };
-        }, { isolationLevel: 'RepeatableRead' });
+        };
+        return transaction ? read(transaction) : this.prisma.$transaction(read, { isolationLevel: 'RepeatableRead' });
     }
 
     async recordsList(dto: FinanceRecordListDto) {
@@ -907,7 +924,7 @@ export class FinanceService {
             const refundAgg = await this.prisma.orderRefund.aggregate({
                 where: {
                     status: 'SUCCESS',
-                    channel: { not: 'BALANCE' },
+                    channel: { notIn: ['BALANCE','SQB_DUPLICATE_VOID'] },
                     refundedAt: { gte: range.startAt, lt: range.endAt },
                 },
                 _sum: { amount: true },

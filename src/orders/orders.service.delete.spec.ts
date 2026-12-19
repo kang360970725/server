@@ -19,7 +19,7 @@ describe('OrdersService deleteOrder', () => {
       },
       orderRefund: { count: jest.fn().mockResolvedValue(0) },
       liveTournamentEntry: {
-        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
         updateMany: jest.fn(),
       },
       userLog: { create: jest.fn() },
@@ -50,7 +50,7 @@ describe('OrdersService deleteOrder', () => {
 
   it('voids an active tournament ticket before deleting its refunded order', async () => {
     const { service, prisma } = createService(OrderStatus.REFUNDED);
-    prisma.liveTournamentEntry.findUnique.mockResolvedValue({ id: 3 });
+    prisma.liveTournamentEntry.findFirst.mockResolvedValue({ id: 3 });
 
     await service.deleteOrder(12, 1);
 

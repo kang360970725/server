@@ -1,3 +1,5 @@
+import { hasReversal, type Exchange } from './sqb-exchange';
+import type { ExchangeSource } from './sqb-exchange-source';
 import { ConflictException } from '@nestjs/common';
 import type { SqbFollowUp } from '@prisma/client';
 import type { matchBills } from './sqb-match';
@@ -63,7 +65,19 @@ export function proof(
     return reject('流水已占用或有其他匹配候选');
   return bill;
 }
-export function reviewedRows(rows: Row[], events: SqbFollowUp[]) {
+export function reviewedRows(
+  rows: Row[],
+  events: SqbFollowUp[],
+  sources: ExchangeSource[] = [],
+  corrections: {
+    refundNo: string;
+    orderId: number;
+    amount: unknown;
+    raw: unknown;
+    refundType: string;
+    order: { status: string };
+  }[] = [],
+) {
   const verified = events.filter((e) => e.action === 'verified');
   for (const r of rows) {
     if (!r.decision) continue;
@@ -84,15 +98,116 @@ export function reviewedRows(rows: Row[], events: SqbFollowUp[]) {
     } else if (!r.bill || !r.receipt || delta(r) !== 0) r.status = 'changed';
   }
   for (const e of events.filter((e) => e.action === 'bundle')) {
-    const { members } = e.snapshot as unknown as { members: Row[] };
+    const { members, kind, exchange } = e.snapshot as unknown as {
+      exchange?: Exchange;
+      members: Row[];
+      kind: string;
+    };
     const group = members.map((m) =>
       rows.find((r) => r.decision && identity(e.day, r) === identity(e.day, m)),
     );
+    // A duplicate adjustment is valid only while both reviewed receipts,
+    // the exact payment and the committed non-cash reversal still agree.
+    const duplicate = kind === 'duplicateVoid';
+    const [kept, removed] = group;
+    const reversal =
+      duplicate &&
+      corrections.find(
+        (c) => c.refundNo === (e.snapshot as { refundNo?: string }).refundNo,
+      );
+    const audit = reversal?.raw as {
+      day: string;
+      receiptId: string;
+      keepReceiptId: string;
+      lineKey: string;
+      customerPayout: boolean;
+    };
+    const validCorrection =
+      !duplicate ||
+      (reversal &&
+        audit?.customerPayout === false &&
+        audit.day === e.day &&
+        group.length === 2 &&
+        !!kept?.bill &&
+        !!removed?.receipt &&
+        !removed.bill &&
+        kept.receipt?.id === audit.keepReceiptId &&
+        kept.bill.key === audit.lineKey &&
+        removed.receipt.id === audit.receiptId &&
+        reversal.orderId === removed.receipt.orderId &&
+        (reversal.refundType === 'FULL'
+          ? reversal.order.status === 'REFUNDED' &&
+            removed.receipt.kind === 'INITIAL'
+          : reversal.refundType === 'PARTIAL' &&
+            removed.receipt.kind === 'SUPPLEMENT') &&
+        Math.round(Number(reversal.amount) * 100) === removed.receipt.cents &&
+        kept.bill.cents === removed.receipt.cents &&
+        group.every(
+          (r, i) =>
+            r.receipt.time === members[i].receipt.time &&
+            r.receipt.serial === members[i].receipt.serial,
+        ));
+    const adjustment =
+      duplicate && validCorrection
+        ? removed.receipt.cents
+        : exchange && !exchange.included
+          ? -exchange.refund.cents
+          : 0;
+    const source =
+      exchange && sources.find((s) => s.refund.id === exchange.refund.id);
+    const validExchange =
+      !exchange ||
+      (source &&
+        !source.block &&
+        !hasReversal(
+          source,
+          exchange.payment,
+          ...members.flatMap((r) => (r.bill ? [r.bill] : [])),
+        ) &&
+        source.refund.exchangeVersion === exchange.refund.exchangeVersion &&
+        rows.some((r) => r.receipt?.id === exchange.refund.id) ===
+          exchange.included &&
+        rows.some(
+          (r) =>
+            r.decision &&
+            r.bill?.key === exchange.payment?.key &&
+            r.receipt?.orderId === exchange.refund.orderId &&
+            r.receipt.cents === -exchange.refund.cents &&
+            delta(r) === 0,
+        ));
     if (
+      (kind !== 'customerBalance' ||
+        group.every(
+          (r, i) =>
+            r &&
+            (r.receipt
+              ? r.receipt.time === members[i].receipt?.time
+              : r.bill?.time === members[i].bill?.time &&
+                r.bill?.refs[0] === members[i].bill?.refs[0]),
+        )) &&
+      validCorrection &&
+      validExchange &&
       group.every((r, i) => r && delta(r) === delta(members[i])) &&
-      group.reduce((n, r) => n + delta(r), 0) === 0
-    )
-      for (const r of group) r.status = 'grouped';
+      group.reduce((n, r) => n + delta(r), 0) + adjustment === 0
+    ) {
+      if (duplicate) removed.duplicateAdjustment = adjustment;
+      if (exchange) group[0].exchangeAdjustment = adjustment;
+      for (const r of group) {
+        if (exchange) r.exchangeSerial = exchange.refund.serial;
+        r.status = 'grouped';
+        r.groupId = e.caseId;
+        r.groupKind = kind;
+      }
+    } else if (duplicate || kind === 'customerBalance') {
+      for (const r of group) if (r) r.status = 'changed';
+    } else if (exchange) {
+      for (const r of group)
+        if (r) {
+          r.exchangeStale = true;
+          r.exchangeSerial = exchange.refund.serial;
+          if (delta(r)) r.status = 'changed';
+        }
+    }
   }
   return rows;
 }

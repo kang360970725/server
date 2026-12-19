@@ -1,3 +1,5 @@
+import { exchangeLeads, type Exchange } from './sqb-exchange';
+import type { ExchangeSource } from './sqb-exchange-source';
 import { createHash } from 'node:crypto';
 import type { Bill } from './sqb-import';
 import type { Receipt } from './sqb-match';
@@ -7,12 +9,16 @@ import { shanghaiReceiptDay } from './receipt-reconciliation';
 export type Meta = {
   id: number;
   customerGameId: string | null;
+  customerUserId?: number | null;
+  customerOriginalIdentifier?: string | null;
   openedAt: Date;
   projectSnapshot: unknown;
 };
 type Kind =
+  | 'exchange'
   | 'delayed'
   | 'combine'
+  | 'overpay'
   | 'different'
   | 'split'
   | 'short'
@@ -49,6 +55,7 @@ export function analyse(
   adjacent: Row[] = [],
   locked = new Set<string>(),
   dispatches = new Map<number, string>(),
+  sources: ExchangeSource[] = [],
 ) {
   const meta = new Map(metadata.map((o) => [o.id, o]));
   const customer = (r: Receipt) => {
@@ -97,6 +104,7 @@ export function analyse(
     confirmable: boolean;
     priority: number;
     conflict: boolean;
+    exchange?: Exchange;
   }[] = [];
   const add = (
     kind: Kind,
@@ -107,12 +115,21 @@ export function analyse(
     priority: number,
     related: Receipt[] = [],
     relatedBills: Bill[] = [],
+    exchange?: Exchange,
   ) => {
-    const difference = total(bs) - total(rs);
+    const difference =
+      total(bs) - total(rs) - (exchange?.included ? exchange.refund.cents : 0);
     const members = [
       ...rs.map((receipt) => identity(day, { status: '', receipt })),
       ...bs.map((bill) => identity(day, { status: '', bill })),
     ];
+    if (exchange) {
+      members.push(identity(day, { status: '', receipt: exchange.refund }));
+      if (exchange.original)
+        members.push(identity(day, { status: '', receipt: exchange.original }));
+      if (exchange.payment)
+        members.push(identity(day, { status: '', bill: exchange.payment }));
+    }
     const blocked = members.some((id) => locked.has(id));
     const id = createHash('sha256')
       .update(
@@ -121,6 +138,20 @@ export function analyse(
           kind,
           rs.map((r) => [r.id, r.time, r.cents, customer(r)]),
           bs.map((b) => [b.key, b.time, b.cents]),
+          // One order can have multiple duplicate or cross-day leads. Each
+          // needs a separate card, but only one can explain the balance.
+          related.map((r) => r.id),
+          relatedBills.map((b) => b.key),
+          ...(exchange
+            ? [
+                exchange.refund.exchangeVersion,
+                exchange.refund.id,
+                exchange.included,
+                exchange.payment?.key,
+                exchange.original?.id,
+                exchange.alreadyReviewed,
+              ]
+            : []),
         ]),
       )
       .digest('hex');
@@ -135,13 +166,29 @@ export function analyse(
       next: blocked ? '该项已进入补收流程，请在跨日待核查中复核。' : next,
       difference,
       priority,
-      confirmable:
-        !blocked &&
-        !difference &&
-        ['combine', 'different', 'split', 'delayed'].includes(kind),
+      exchange,
+      confirmable: exchange
+        ? !blocked && !exchange.block
+        : !blocked &&
+          !difference &&
+          ['combine', 'different', 'split', 'delayed'].includes(kind),
       conflict: false,
     });
   };
+  const replacements = exchangeLeads(day, rows, meta, sources, orders, bills);
+  for (const { order, bill, exchange } of replacements) {
+    add(
+      'exchange',
+      [order],
+      [bill],
+      exchange.evidence,
+      exchange.block || '核实原单未退回客户、已转至新单，并核对两次收款凭证。',
+      exchange.block ? 3 : 0,
+      [],
+      [],
+      exchange,
+    );
+  }
   // Remaining equal amounts compete across the whole day. Display alternatives,
   // but never consume a payment here or let a stale suggestion alter the ledger.
   for (const b of bills) {
@@ -192,6 +239,21 @@ export function analyse(
       .filter((r) => r.cents < b.cents)
       .sort((a, c) => distance(a, b) - distance(c, b))
       .slice(0, 24);
+    const singles = pool.filter(
+      (r) =>
+        customer(r) &&
+        b.cents - r.cents <= Math.min(5000, b.cents * 0.05) &&
+        distance(r, b) <= 3600,
+    );
+    for (const r of singles.slice(0, 3))
+      add(
+        'overpay',
+        [r],
+        [b],
+        '流水略高于同一时段的订单金额，请先核实付款人和收款凭证。',
+        '核实客户多付后，可充入会员余额或登记客服余额备注。',
+        4,
+      );
     const options: {
       group: Receipt[];
       same: boolean;
@@ -260,11 +322,13 @@ export function analyse(
           (other.length
             ? '另有已试配的同额订单与组内另一单游戏 ID 一致，需排除错配。'
             : ''),
-        o.diff
-          ? '核对两边的明细，查清差额对应哪笔费用。'
-          : o.same
-            ? '核实付款凭证是否覆盖以下全部订单。'
-            : '检查代付或拼单凭证，不能仅凭金额认定合付。',
+        o.same && total(o.group) < b.cents
+          ? '核实客户多付后，可充入会员余额或登记客服余额备注。'
+          : o.diff
+            ? '核对两边的明细，查清差额对应哪笔费用。'
+            : o.same
+              ? '核实付款凭证是否覆盖以下全部订单。'
+              : '检查代付或拼单凭证，不能仅凭金额认定合付。',
         o.same && !o.diff ? 1 : o.diff ? 4 : 3,
         other.map((x) => x.receipt),
         other.map((x) => x.bill),
@@ -301,7 +365,14 @@ export function analyse(
         '逐笔核对付款方、流水号和收款凭证。',
         2,
       );
-    if (!splits.length && near.length && gap(near[0], r) <= 90)
+    if (
+      !splits.length &&
+      near.length &&
+      gap(near[0], r) <= 90 &&
+      !replacements.some(
+        (x) => x.order.id === r.id && x.bill.key === near[0].key,
+      )
+    )
       add(
         'short',
         [r],
@@ -408,6 +479,8 @@ export function analyse(
   }
   const usedR = new Set(cards.flatMap((c) => c.orders.map((r) => r.id))),
     usedB = new Set(cards.flatMap((c) => c.bills.map((b) => b.key)));
+  for (const c of cards)
+    if (c.exchange?.included) usedR.add(c.exchange.refund.id);
   for (const row of rows) {
     if (
       (row.decision && row.status !== 'changed') ||
@@ -429,6 +502,7 @@ export function analyse(
   const keys = (c: (typeof cards)[number]) => [
     ...c.orders.map((r) => 'r' + r.id),
     ...c.bills.map((b) => 'b' + b.key),
+    ...(c.exchange ? ['r' + c.exchange.refund.id] : []),
   ];
   for (const c of cards)
     for (const key of keys(c)) counts.set(key, (counts.get(key) || 0) + 1);

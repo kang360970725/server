@@ -5,7 +5,7 @@ describe('OrdersService getMyLiveTournament orphan protection', () => {
   function createService(order: { status: OrderStatus } | null) {
     const prisma = {
       liveTournamentEntry: {
-        findFirst: jest.fn().mockResolvedValue({ id: 3 }),
+        findMany: jest.fn().mockResolvedValue([{ id: 3 }]),
       },
       order: { findUnique: jest.fn().mockResolvedValue(order) },
       user: { findUnique: jest.fn() },
@@ -19,7 +19,7 @@ describe('OrdersService getMyLiveTournament orphan protection', () => {
     const { service, prisma } = createService(null);
 
     await expect(service.getMyLiveTournament(1127, 14923)).resolves.toBeNull();
-    expect(prisma.liveTournamentEntry.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+    expect(prisma.liveTournamentEntry.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { orderId: 14923, memberId: 1127, activeMemberId: 1127, status: { not: 'VOID' } },
     }));
     expect(prisma.user.findUnique).not.toHaveBeenCalled();

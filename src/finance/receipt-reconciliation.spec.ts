@@ -101,6 +101,7 @@ describe('FinanceService 收款数据读取', () => {
         { receiptKey: 'INITIAL:1', kind: 'INITIAL', orderId: 1, autoSerial: 'OLD-1', amount: 100,
           paidAt: new Date('2026-08-30T16:01:00Z'), channel: 'MANUAL_SHOUQIANBA', orderSource: 'TUTU_PLATFORM' },
       ]).mockResolvedValueOnce([{ orderId: 1 }]) },
+      sqbFollowUp: { findMany: jest.fn().mockResolvedValue([]) },
       memberRechargeOrder: { findMany: jest.fn().mockResolvedValue([
         { id: 1, rechargeNo: 'R1', payAmount: 200, bonusAmount: 50, grantedAmount: 250,
           channel: 'MANUAL', paidAt: new Date('2026-08-30T16:02:00Z') },

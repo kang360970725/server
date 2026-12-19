@@ -1,0 +1,334 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
+import type { OrdersService } from '../orders/orders.service';
+import { verifyMergeOrders } from './sqb-combine';
+import { identity, type Row } from './sqb-follow';
+
+type Db = Prisma.TransactionClient;
+export type Reviewer = {
+  userId: number;
+  permissions?: string[];
+  userType?: string;
+  roleName?: string;
+};
+export function canCorrect(user?: Reviewer) {
+  return (
+    !!user?.userId &&
+    ([user.userType, user.roleName].some(
+      (v) => v?.trim().toUpperCase() === 'SUPER_ADMIN',
+    ) ||
+      (Array.isArray(user.permissions) &&
+        ['finance:expense:manage', 'orders:detail:refund:button'].every((p) =>
+          user.permissions.includes(p),
+        )))
+  );
+}
+export function requireReviewer(user: Reviewer) {
+  if (!canCorrect(user))
+    throw new ForbiddenException('需要同时拥有财务管理和订单退款权限');
+}
+export type Case = { day: string; caseId: string; version: number };
+export type Correction = Case & {
+  token: string;
+  receiptId: string;
+  note: string;
+  confirmed: boolean;
+};
+const cents = (n: unknown) => Math.round(Number(n) * 100);
+const manual = new Set(['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL']);
+
+// Rebuild the two choices from saved evidence. Never accept an amount, order
+// number or replacement bill supplied by the browser.
+export async function duplicatePair(db: Db, rows: Row[], input: Case) {
+  const { day, caseId, version } = input;
+  const source = rows.find((r) => identity(day, r) === caseId);
+  if (
+    !source ||
+    source.status !== 'systemOnly' ||
+    source.decision ||
+    source.bill ||
+    !source.receipt?.orderId ||
+    source.receipt.cents <= 0 ||
+    !['INITIAL', 'SUPPLEMENT'].includes(source.receipt.kind)
+  )
+    return;
+  const amount = source.receipt.cents;
+  const equal = rows.filter(
+    (r) => r.receipt?.orderId && r.receipt.cents === amount,
+  );
+  const orders = await db.order.findMany({
+    where: { id: { in: equal.map((r) => r.receipt.orderId) } },
+    select: {
+      id: true,
+      autoSerial: true,
+      createdAt: true,
+      updatedAt: true,
+      projectId: true,
+      customerGameId: true,
+      customerUserId: true,
+      isGifted: true,
+      isPaid: true,
+      isTestPayment: true,
+      orderSource: true,
+      status: true,
+      paidAmount: true,
+      balanceSettlementMode: true,
+      latestPaymentId: true,
+      projectSnapshot: true,
+      project: { select: { billingMode: true } },
+      refunds: { select: { id: true } },
+      payments: {
+        select: {
+          id: true,
+          status: true,
+          channel: true,
+          isTestPayment: true,
+          transactionId: true,
+          providerSn: true,
+          clientSn: true,
+        },
+      },
+    },
+  });
+  const byId = new Map(orders.map((o) => [o.id, o]));
+  const game = byId.get(source.receipt.orderId)?.customerGameId?.trim();
+  if (!/^\d{5,32}$/.test(game || '') || /^0+$/.test(game)) return;
+  const same = equal.filter(
+    (r) => byId.get(r.receipt.orderId)?.customerGameId?.trim() === game,
+  );
+  if (same.length !== 2) return;
+  const other = same.find((r) => r !== source);
+  if (
+    !other ||
+    other.decision ||
+    other.status !== 'offset' ||
+    !other.bill?.refs?.[0] ||
+    other.bill.day !== day ||
+    other.bill.cents !== amount ||
+    other.receipt.orderId === source.receipt.orderId
+  )
+    return;
+  const bill = other.bill;
+  if (
+    rows.some(
+      (r) =>
+        r !== other &&
+        r.bill &&
+        (r.bill.refs.some((ref) => bill.refs.includes(ref)) ||
+          (r.bill.cents === amount && !r.receipt && !r.decision)),
+    )
+  )
+    return;
+  const pair = same
+    .map((r) => ({ receipt: r.receipt, order: byId.get(r.receipt.orderId) }))
+    .sort(
+      (a, b) =>
+        +a.order.createdAt - +b.order.createdAt || a.order.id - b.order.id,
+    );
+  const [first, later] = pair;
+  if (
+    later.receipt.kind !== 'INITIAL' ||
+    first.order.projectId !== later.order.projectId
+  )
+    return;
+  const snapshots = await db.orderReceipt.findMany({
+    where: { orderId: { in: pair.map((p) => p.order.id) } },
+  });
+  for (const { receipt: r, order: o } of pair) {
+    if (
+      !r.time.startsWith(day) ||
+      r.serial !== o.autoSerial ||
+      r.refs.some((ref) => bill.refs.includes(ref)) ||
+      !o.isPaid ||
+      o.isGifted ||
+      o.isTestPayment ||
+      o.customerUserId ||
+      o.refunds.length ||
+      (o.orderSource && o.orderSource !== 'CUSTOMER_SERVICE_MANUAL') ||
+      !['COMPLETED', 'ARCHIVED'].includes(o.status) ||
+      o.balanceSettlementMode === 'RESERVE_CAPTURE' ||
+      o.payments.length > 1 ||
+      (o.latestPaymentId && !o.payments.length) ||
+      o.payments.some(
+        (p) =>
+          p.id !== o.latestPaymentId ||
+          !manual.has(p.channel) ||
+          p.status !== 'SUCCESS' ||
+          p.isTestPayment ||
+          p.transactionId ||
+          p.providerSn ||
+          p.clientSn,
+      )
+    )
+      return;
+    const parts = snapshots.filter((s) => s.orderId === o.id);
+    if (
+      parts.some((s) => !manual.has(s.channel) || cents(s.amount) <= 0) ||
+      (parts.length &&
+        (parts.reduce((n, s) => n + cents(s.amount), 0) !==
+          cents(o.paidAmount) ||
+          !parts.some((s) => s.receiptKey === r.id && s.kind === r.kind)))
+    )
+      return;
+    if (r.kind === 'SUPPLEMENT') {
+      if (
+        cents(o.paidAmount) <= amount ||
+        !parts.some((s) => s.kind === 'INITIAL') ||
+        ((o.projectSnapshot as { billingMode?: string })?.billingMode ||
+          o.project.billingMode) !== 'HOURLY'
+      )
+        return;
+    } else if (
+      r.kind !== 'INITIAL' ||
+      cents(o.paidAmount) !== amount ||
+      parts.length > 1
+    )
+      return;
+  }
+  const caseIds = [
+    ...same.map((r) => identity(day, r)),
+    day + ':B:' + bill.key,
+  ];
+  const events = await db.sqbFollowUp.findMany({
+    where: {
+      OR: [
+        { caseId: { in: caseIds } },
+        { action: 'reported', paidDay: day, reference: { in: bill.refs } },
+      ],
+    },
+    select: { caseId: true, version: true, action: true },
+    orderBy: { version: 'desc' },
+  });
+  if (
+    events.some((e) => e.action !== 'investigate') ||
+    (events.find((e) => e.caseId === caseId)?.version || 0) !== version
+  )
+    return;
+  await verifyMergeOrders(
+    db,
+    pair.map((p) => p.receipt),
+  );
+  const options = pair.map(({ receipt: r, order: o }) => ({
+    ...r,
+    remaining: cents(o.paidAmount) - amount,
+    createdAt: o.createdAt.toISOString(),
+  }));
+  const token = createHash('sha256')
+    .update(
+      JSON.stringify([
+        day,
+        caseId,
+        version,
+        options,
+        pair.map((p) => [
+          p.order.updatedAt,
+          p.order.projectId,
+          p.order.customerGameId,
+        ]),
+        bill.key,
+        bill.refs,
+        bill.time,
+        events,
+      ]),
+    )
+    .digest('hex');
+  return { token, bill, options, source };
+}
+
+export async function correctPair(
+  tx: Db,
+  orders: OrdersService,
+  user: Reviewer,
+  input: Correction,
+  rows: Row[],
+) {
+  requireReviewer(user);
+  const note = typeof input.note === 'string' ? input.note.trim() : '';
+  if (!note || note.length > 60 || input.confirmed !== true || !input.receiptId)
+    throw new BadRequestException(
+      '请选中一笔重复记录，填写原因并确认仅内部退单',
+    );
+  const pair = await duplicatePair(tx, rows, input);
+  if (!pair || pair.token !== input.token)
+    throw new ConflictException('匹配依据或跟进记录已变化，请重新核查');
+  const { bill, options, source } = pair;
+  const target = options.find((r) => r.id === input.receiptId);
+  if (!target) throw new BadRequestException('只能退本组中的一笔同额记录');
+  const keep = options.find((r) => r !== target);
+  const { day, caseId, version } = input;
+  const operatorId = user.userId,
+    partial = target.kind === 'SUPPLEMENT';
+  const refundNo = 'SQBVOID-' + pair.token.slice(0, 32);
+  const reason =
+    '重复派单·' +
+    (partial ? '撤补款' : '退整单') +
+    ' ¥' +
+    (target.cents / 100).toFixed(2) +
+    ' ' +
+    target.serial +
+    '，保留 ' +
+    keep.serial +
+    '，不外退。' +
+    note;
+  if (reason.length > 128)
+    throw new BadRequestException('订单号较长，请缩短退款原因');
+  const members: Row[] = [
+    { receipt: keep, bill, status: 'reviewed' },
+    { receipt: target, status: 'changed' },
+  ];
+  await tx.sqbReview.createMany({
+    data: members.map((m) => ({
+      day,
+      receiptId: m.receipt.id,
+      lineKey: m.bill?.key || null,
+      operatorId,
+      reason: '组合核验 ' + reason,
+    })),
+  });
+  await orders.correctDuplicateReceiptTx(tx, {
+    orderId: target.orderId,
+    keepOrderId: keep.orderId,
+    operatorId,
+    cents: target.cents,
+    day,
+    receiptId: target.id,
+    keepReceiptId: keep.id,
+    lineKey: bill.key,
+    reference: bill.refs[0],
+    reason,
+    partial,
+    refundNo,
+    paidAt: new Date(target.time.replace(' ', 'T') + '+08:00'),
+  });
+  await tx.sqbFollowUp.create({
+    data: {
+      caseId,
+      day,
+      version: version + 1,
+      action: 'duplicate_void',
+      note: reason,
+      operatorId,
+      reference: bill.refs[0],
+      snapshot: JSON.parse(JSON.stringify({ ...source, refundNo })),
+    },
+  });
+  await tx.sqbFollowUp.create({
+    data: {
+      caseId: 'bundle:' + refundNo,
+      day,
+      version: 1,
+      action: 'bundle',
+      note: reason,
+      operatorId,
+      snapshot: JSON.parse(
+        JSON.stringify({ members, kind: 'duplicateVoid', refundNo }),
+      ),
+    },
+  });
+  return { success: true, refundNo };
+}

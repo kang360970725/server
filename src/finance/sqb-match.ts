@@ -32,6 +32,13 @@ export function matchBills(
     bill?: Bill;
     receipt?: Receipt;
     decision?: Decision;
+    mergeLocked?: boolean;
+    groupId?: string;
+    groupKind?: string;
+    duplicateAdjustment?: number;
+    exchangeAdjustment?: number;
+    exchangeSerial?: string;
+    exchangeStale?: boolean;
     candidates?: (Receipt & { delay: number; shared: boolean })[];
     candidateCount?: number;
     evidence?: 'reference' | 'amountTime';

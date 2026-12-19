@@ -29,7 +29,7 @@ export type ReceiptItem = {
 
 export function reconcileReceipts(receipts: ReceiptItem[]) {
   const bucket = () => ({ orderIds: new Set<number>(), manualOrderIds: new Set<number>(),
-    allPaid: 0, orderPaid: 0, orderCash: 0, balance: 0, manual: 0, recharge: 0, rechargeCount: 0,
+    held: 0, allPaid: 0, orderPaid: 0, orderCash: 0, balance: 0, manual: 0, recharge: 0, rechargeCount: 0,
     grossCashReceipt: 0, refund: 0, refundCount: 0, cashRefund: 0, balanceRefund: 0,
     offlineOrderIds: new Set<number>(), offline: 0, onlineOrderIds: new Set<number>(), online: 0,
     dispatcherMap: new Map<string, any>(), offlineDispatcherMap: new Map<string, any>(), detailRows: [] as any[] });
@@ -39,16 +39,19 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
     if (!days.has(axis)) days.set(axis, bucket());
     const day = days.get(axis)!;
     const cents = Math.round(Number(item.paidAmount) * 100);
+    const held = item.kind === 'BALANCE_NOTE';
     const recharge = item.kind === 'RECHARGE';
-    const refund = item.kind === 'REFUND';
+    const correction = item.channel === 'SQB_DUPLICATE_VOID';
+    const refund = item.kind === 'REFUND' && !correction;
     const cash = item.channel !== 'BALANCE';
     const normalizedChannel = String(item.channel || '').trim().toUpperCase();
-    const offline = !recharge && !refund && ['MANUAL', 'MANUAL_SHOUQIANBA', 'MANUAL_CONFIRMED'].includes(normalizedChannel);
+    const offline = correction || !held && !recharge && !refund && ['MANUAL', 'MANUAL_SHOUQIANBA', 'MANUAL_CONFIRMED'].includes(normalizedChannel);
     // 只有具备平台交易回执的明确渠道才能标记为“线上自动验证”；未知历史渠道不得推断为已验证。
     const online = !recharge && !refund && ['SHOUQIANBA_WAP', 'MINIAPP_WECHAT'].includes(normalizedChannel);
     // 当前业务约定：非小程序外部收款均为收钱吧；储值消费不重复计现金。
     const manual = !refund && cash && (recharge ? item.channel === 'MANUAL' : item.orderSource !== 'MINIAPP_SELF_SERVICE');
     const channelLabelMap: Record<string, string> = {
+      SQB_DUPLICATE_VOID: '重复派单冲减（无资金退回）',
       MANUAL: '人工线下收款', MANUAL_SHOUQIANBA: '线下收款', MANUAL_CONFIRMED: '线下收款',
       SHOUQIANBA_WAP: '收钱吧在线收款', MINIAPP_WECHAT: '小程序微信支付',
       CUSTOMER_SERVICE_BALANCE: '客服责任余额代偿', BALANCE: '会员储值',
@@ -57,13 +60,14 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
       cashAmount: cash ? cents / 100 : 0, netRevenueAmount: cash ? cents / 100 : 0,
       dispatcherLabel: item.dispatcherName || '未指定',
       dispatcherUserType: item.dispatcherUserType || 'UNKNOWN',
-      receiptTypeLabel: refund ? '订单退款' : recharge ? '会员充值' : item.kind === 'SUPPLEMENT' ? '订单补收' : '订单收款',
+      receiptTypeLabel: held ? '客服余额留存' : correction ? '重复派单冲减' : refund ? '订单退款' : recharge ? '会员充值' : item.kind === 'SUPPLEMENT' ? '订单补收' : '订单收款',
       channelLabel: channelLabelMap[normalizedChannel] || (recharge ? '会员充值' : '其他收款'),
       reconciliationType: refund ? 'REFUND' : offline ? 'OFFLINE' : online ? 'ONLINE' : recharge ? 'RECHARGE' : 'OTHER',
-      reconciliationLabel: refund ? '退款已完成' : offline ? '线下待人工核对' : online ? '线上自动验证' : recharge ? '会员充值' : '其他',
+      reconciliationLabel: held ? '已核实，未入会员钱包' : correction ? '已核实重复派单' : refund ? '退款已完成' : offline ? '线下待人工核对' : online ? '线上自动验证' : recharge ? '会员充值' : '其他',
       hasExternalPaymentReference: Boolean(item.providerSn || item.transactionId || item.clientSn) };
     for (const b of [total, day]) {
-      if (recharge) { b.recharge += cents; b.rechargeCount++; }
+      if (held) b.held += cents;
+      else if (recharge) { b.recharge += cents; b.rechargeCount++; }
       else if (refund) {
         b.refund += Math.abs(cents); b.refundCount++;
         b.orderPaid += cents;
@@ -81,7 +85,7 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
       if (cash && !refund) b.grossCashReceipt += cents;
       if (manual) b.manual += cents;
     }
-    if (!recharge && !refund && manual) {
+    if (!held && !recharge && !refund && manual) {
       const key = String(item.dispatcherId || 0);
       if (!day.dispatcherMap.has(key)) day.dispatcherMap.set(key, { dispatcherId: item.dispatcherId || null,
         dispatcherName: detail.dispatcherLabel, dispatcherLabel: detail.dispatcherLabel,
@@ -100,7 +104,7 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
     day.detailRows.push(detail);
   }
   const summarize = (b: ReturnType<typeof bucket>) => ({
-    allOrderCount: b.orderIds.size, allPaidAmountTotal: b.allPaid / 100,
+    heldBalanceTotal: b.held / 100, allOrderCount: b.orderIds.size, allPaidAmountTotal: b.allPaid / 100,
     grossCashReceiptAmountTotal: b.grossCashReceipt / 100,
     refundAmountTotal: b.refund / 100, refundCount: b.refundCount,
     cashRefundAmountTotal: b.cashRefund / 100, memberBalanceRefundAmountTotal: b.balanceRefund / 100,

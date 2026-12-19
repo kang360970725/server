@@ -3841,6 +3841,12 @@ export class OrdersService {
             throw new NotFoundException('订单不存在');
         }
 
+        order.reconciliationLogs = await this.prisma.userLog.findMany({
+            where: {targetType: 'ORDER', targetId: id, action: {in: ['SQB_DUPLICATE_VOID', 'SQB_DUPLICATE_KEEP', 'SQB_BALANCE_NOTE', 'SQB_BALANCE_CREDIT']}},
+            orderBy: {id: 'desc'},
+            select: {id: true, userId: true, createdAt: true, action: true, remark: true},
+        });
+
         const dispatcherReviewLog = await this.prisma.userLog.findFirst({
             where: {action: 'MINI_ORDER_DISPATCHER_REVIEW', targetType: 'ORDER', targetId: id},
             orderBy: {createdAt: 'desc'},
@@ -4343,12 +4349,14 @@ export class OrdersService {
                     status: true,
                     isPaid: true,
                     orderSource: true,
+                    refunds: {where: {channel: 'SQB_DUPLICATE_VOID'}, select: {id: true}},
                 },
             });
             if (!lockedOrder) throw new NotFoundException('订单不存在');
             if (String(lockedOrder.status) !== OrderStatus.REFUNDED) {
                 throw new BadRequestException('仅已退款订单允许删除');
             }
+            if (lockedOrder.refunds?.length) throw new BadRequestException('重复派单冲减记录需要保留核查凭证，不允许删除');
             const pendingManualRefunds = await tx.orderRefund.count({
                 where: {orderId, status: 'MANUAL_REQUIRED'},
             });
@@ -5864,6 +5872,249 @@ export class OrdersService {
      * 退款功能
      * todo 1-24需确认是否将所有生成流水都处理退款。无论什么状态
      * -----------------------------*/
+    private async recalculatePartialRefundTx(tx: Prisma.TransactionClient, order: any, operatorId: number,
+        refundAmount: number, remainingAmount: number, staffLiable: boolean, liableUserIds: number[], remark?: string) {
+        const orderId = order.id;
+        await tx.order.update({
+            where: {id: orderId},
+            data: {settlementBaseAmount: remainingAmount},
+        });
+
+        if ((order.settlements || []).length > 0) {
+            const recalculationOrder = await this.loadOrderForSettlementTx({
+                tx,
+                orderId,
+                scope: 'COMPLETED_AND_ARCHIVED',
+            });
+            (recalculationOrder as any).settlementBaseAmount = remainingAmount;
+            const rebuiltPlan = await this.buildSettlementPlanFromOrder({
+                order: recalculationOrder,
+                playerEvaluations: recalculationOrder?.playerEvaluations || [],
+                defaultToGood: true,
+            });
+            const settlementsToCreate = this.applyPartialRefundLiabilityToSettlements(
+                rebuiltPlan.settlementsToCreate,
+                staffLiable,
+                liableUserIds,
+                remark ? `PARTIAL_REFUND_LIABLE:${remark}` : 'PARTIAL_REFUND_LIABLE',
+            );
+            const rebuilt = await this.applySettlementPlanTx({
+                tx,
+                order: recalculationOrder,
+                operatorId,
+                settlementsToCreate,
+                mode: 'REPAIR_REBUILD',
+                reason: remark || '部分退款后按剩余金额重算',
+            });
+
+            const renewalGroup = await tx.orderRenewalGroup.findUnique({
+                where: {orderId},
+                select: {id: true, status: true},
+            });
+            let renewalResult: any = null;
+            if (String(renewalGroup?.status || '') === 'SETTLED') {
+                await this.reverseRenewalBonusesTx({
+                    tx,
+                    orderId,
+                    operatorId,
+                    reason: remark || '部分退款后按剩余金额重算分红',
+                    groupStatusAfter: 'REVERSED',
+                });
+                await tx.orderRenewalGroup.update({
+                    where: {id: Number(renewalGroup?.id)},
+                    data: {
+                        status: 'PENDING',
+                        invalidatedBy: null,
+                        invalidatedAt: null,
+                        invalidateReason: null,
+                    },
+                });
+                renewalResult = await this.processRenewalAtConfirmTx({
+                    tx,
+                    order: recalculationOrder,
+                    settlementBatchId: rebuilt.settlementBatchId,
+                    operatorId,
+                    mode: 'SETTLE',
+                });
+            }
+
+            await this.afterSettlementAppliedTx({
+                tx,
+                orderId,
+                operatorId,
+                settlements: rebuilt.settlements || [],
+                action: 'PARTIAL_REFUND_RECALCULATE',
+                remark: remark || '部分退款后按剩余金额重算',
+                logExtra: {
+                    refundAmount,
+                    remainingAmount,
+                    staffLiable,
+                    liableUserIds: staffLiable ? liableUserIds : [],
+                    renewalResult,
+                },
+            });
+            return {
+                settlementBatchId: rebuilt.settlementBatchId,
+                rebuiltSettlementCount: rebuilt.rebuiltSettlementCount,
+                renewalResult,
+            };
+        }
+
+        return null;
+    }
+
+    private async reverseFullRefundTx(tx: Prisma.TransactionClient, order: any, operatorId: number, now: Date, remark?: string) {
+        const orderId = order.id;
+        // 1) 订单状态置 REFUNDED（要“结单状态并标记退款”：这里用 REFUNDED 即“已结单且已退款”）
+        await tx.order.update({
+            where: {id: orderId},
+            data: {status: OrderStatus.REFUNDED},
+        });
+
+        // 2) 当前/历史 dispatch 如果不是终态，可选标记为 COMPLETED（防止继续流转）
+        //    这里按“退款即结束”处理：把非 COMPLETED 的 ACCEPTED/WAIT_ACCEPT/WAIT_ASSIGN/ARCHIVED 统一改为 COMPLETED
+        await tx.orderDispatch.updateMany({
+            where: {
+                orderId,
+                status: {
+                    in: [DispatchStatus.WAIT_ASSIGN, DispatchStatus.WAIT_ACCEPT, DispatchStatus.ACCEPTED, DispatchStatus.ARCHIVED],
+                },
+            },
+            data: {
+                status: DispatchStatus.COMPLETED,
+                completedAt: now,
+                remark: remark ? `REFUND:${remark}` : 'REFUND',
+            },
+        });
+
+        // 2.1) 退款后刷新本单相关参与者工作状态，避免“已接单但退款后仍卡 WORKING”
+        const refundParticipantUserIds = Array.from(
+            new Set(
+                [
+                    ...((order.dispatches || []).flatMap((d: any) => d?.participants || []) as any[]),
+                    ...((order.settlements || []).map((s: any) => ({
+                        userId: s?.userId,
+                    })) as any[]),
+                ]
+                    .map((p: any) => Number(p?.userId || 0))
+                    .filter((n: number) => Number.isFinite(n) && n > 0),
+            ),
+        );
+        if (refundParticipantUserIds.length > 0) {
+            await this.refreshPlayerWorkStatusByActiveAcceptedDispatches(tx, refundParticipantUserIds);
+        }
+
+        // 3) 若已经结单产生 settlements：清零陪玩收益（finalEarnings=0，manualAdjustment = -calculatedEarnings）
+        //    这样“清零”且保留 calculatedEarnings 便于追溯
+        if (order.settlements && order.settlements.length > 0) {
+            for (const s of order.settlements) {
+                await tx.orderSettlement.update({
+                    where: {id: s.id},
+                    data: {
+                        finalEarnings: 0,
+                        manualAdjustment: 0 - Number(s.calculatedEarnings ?? 0),
+                        adjustedBy: operatorId,
+                        adjustedAt: now,
+                        adjustRemark: remark ? `REFUND_CLEAR:${remark}` : 'REFUND_CLEAR',
+                    },
+                });
+            }
+        }
+
+        // 同步汇总
+        await tx.order.update({
+            where: {id: orderId},
+            data: {
+                totalPlayerEarnings: 0,
+            },
+        });
+
+        // ✅ 4) 钱包冲正：无论是否已有 settlements，只要订单曾产生收益流水都要回滚
+        await this.wallet.reverseOrderSettlementEarnings({orderId}, tx);
+
+        // ✅ 4.1) 续单分红全额冲正 / 待结算续单置无效
+        await this.reverseRenewalBonusesTx({
+            tx,
+            orderId,
+            operatorId,
+            reason: remark ? `ORDER_REFUNDED:${remark}` : 'ORDER_REFUNDED',
+            groupStatusAfter: 'REVERSED',
+        });
+
+    }
+
+    // Only called inside the reconciliation transaction. This correction has no customer
+    // disbursement, payment event, balance credit, penalty or external refund request.
+    async correctDuplicateReceiptTx(tx: Prisma.TransactionClient, input: {
+        orderId: number; keepOrderId: number; operatorId: number; cents: number; day: string;
+        receiptId: string; keepReceiptId: string; lineKey: string; reference: string;
+        reason: string; partial: boolean; refundNo: string; paidAt: Date;
+    }) {
+        const {orderId, keepOrderId, operatorId, reason, partial, refundNo, cents} = input;
+        const order = await tx.order.findUnique({
+            where: {id: orderId},
+            include: {
+                settlements: true, dispatches: {include: {participants: true}},
+                refunds: true, project: {select: {billingMode: true}},
+            },
+        });
+        const remaining = Math.round(Number(order?.paidAmount) * 100) - cents;
+        if (!order?.isPaid || order.isGifted || order.customerUserId || order.refunds.length ||
+            !['COMPLETED', 'ARCHIVED'].includes(order.status) || order.balanceSettlementMode === 'RESERVE_CAPTURE' ||
+            !Number.isSafeInteger(cents) || cents <= 0 || orderId === keepOrderId ||
+            (partial ? remaining <= 0 || this.getBillingModeFromOrder(order) !== BillingMode.HOURLY : remaining !== 0) ||
+            await tx.liveTournamentEntry.findFirst({where: {orderId}})) {
+            throw new ConflictException('无法安全退单，请核实订单状态、收款和结算');
+        }
+        const walletRows = () => tx.walletTransaction.findMany({
+            where: {orderId}, select: {id: true, status: true, sourceType: true, sourceId: true, remark: true},
+        });
+        const before = await walletRows();
+        if (before.some(t => ['ORDER_SETTLEMENT_RECALC', 'ORDER_SETTLEMENT_REVERSAL', 'ORDER_SETTLEMENT_ORPHAN_REVERSAL'].includes(t.sourceType))) {
+            throw new ConflictException('订单已有结算重算或冲正流水，请先人工复核钱包');
+        }
+        const now = new Date();
+        const audit = {...input, paidAt: input.paidAt.toISOString(), correctedAt: now.toISOString(), customerPayout: false};
+        await tx.orderRefund.create({data: {
+            orderId, refundNo, channel: 'SQB_DUPLICATE_VOID', status: 'SUCCESS', amount: cents / 100,
+            refundType: partial ? 'PARTIAL' : 'FULL', staffLiable: partial ? false : null,
+            remainingAmount: remaining / 100, currency: 'CNY', reason, operatorId, raw: audit,
+            // Non-cash record takes effect on the receipt day. createdAt and raw.correctedAt record the actual operation.
+            refundedAt: input.paidAt,
+        }});
+        if (partial) {
+            await this.recalculatePartialRefundTx(tx, order, operatorId, cents / 100, remaining / 100, false, [], reason);
+        } else {
+            await this.reverseFullRefundTx(tx, order, operatorId, now, reason);
+        }
+        await this.rebuildPerformanceAndFinanceByOrderId({tx, orderId});
+        const prior = new Map(before.map(t => [t.id, t.status]));
+        const after = await walletRows();
+        const earnings = new Set(before.filter(t => t.sourceType === 'ORDER_SETTLEMENT' && t.status !== 'REVERSED').map(t => t.id));
+        const reversed = new Set(after.filter(t => t.sourceType === 'ORDER_SETTLEMENT_REVERSAL' && !prior.has(t.id)).map(t => t.sourceId));
+        if ((order.settlements.some(s => Number(s.finalEarnings) !== 0) && !earnings.size) ||
+            [...earnings].some(id => partial ? !reversed.has(id) : !after.some(t => t.id === id && t.status === 'REVERSED'))) {
+            throw new ConflictException('原订单结算与钱包流水不一致，已撤销本次操作，请人工复核');
+        }
+        // Rebuilds append a reversal without changing the old transaction status.
+        // Attach the same reason to both ends, including the original release.
+        const walletIds: number[] = [];
+        const line = reason + ' · 操作人 #' + operatorId + ' · ' + refundNo + ' · ' + now.toISOString();
+        for (const entry of after) {
+            const release = entry.sourceType === 'WALLET_HOLD_RELEASE' && earnings.has(entry.sourceId);
+            if (prior.get(entry.id) === entry.status && !earnings.has(entry.id) && !release) continue;
+            walletIds.push(entry.id);
+            await tx.walletTransaction.update({
+                where: {id: entry.id},
+                data: {remark: [entry.remark, line].filter(Boolean).join('\n')},
+            });
+        }
+        for (const id of [orderId, keepOrderId]) {
+            await this.logOrderAction(operatorId, id, id === orderId ? 'SQB_DUPLICATE_VOID' : 'SQB_DUPLICATE_KEEP',
+                {...audit, walletIds, remark: reason}, tx, reason);
+        }
+    }
+
     async refundOrder(
         orderId: number,
         operatorId: number,
@@ -6101,7 +6352,8 @@ export class OrdersService {
         const penaltyWarnings: string[] = [];
 
         await this.prisma.$transaction(async (tx) => {
-            if (manualHourly && !tournamentEntry) {
+            // Serialize ordinary manual refunds with reconciliation corrections.
+            if (!tournamentEntry && ['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL'].includes(latestPaymentChannel)) {
                 await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
                 const locked = await tx.order.findUnique({where: {id: orderId}, select: {paidAmount: true, status: true}});
                 const current = await tx.orderRefund.aggregate({
@@ -6179,90 +6431,9 @@ export class OrdersService {
             }
 
             if (isPartialRefund) {
-                await tx.order.update({
-                    where: {id: orderId},
-                    data: {settlementBaseAmount: remainingAmount},
-                });
-
-                if ((order.settlements || []).length > 0) {
-                    const recalculationOrder = await this.loadOrderForSettlementTx({
-                        tx,
-                        orderId,
-                        scope: 'COMPLETED_AND_ARCHIVED',
-                    });
-                    (recalculationOrder as any).settlementBaseAmount = remainingAmount;
-                    const rebuiltPlan = await this.buildSettlementPlanFromOrder({
-                        order: recalculationOrder,
-                        playerEvaluations: recalculationOrder?.playerEvaluations || [],
-                        defaultToGood: true,
-                    });
-                    const settlementsToCreate = this.applyPartialRefundLiabilityToSettlements(
-                        rebuiltPlan.settlementsToCreate,
-                        staffLiable,
-                        liableUserIds,
-                        remark ? `PARTIAL_REFUND_LIABLE:${remark}` : 'PARTIAL_REFUND_LIABLE',
-                    );
-                    const rebuilt = await this.applySettlementPlanTx({
-                        tx,
-                        order: recalculationOrder,
-                        operatorId,
-                        settlementsToCreate,
-                        mode: 'REPAIR_REBUILD',
-                        reason: remark || '部分退款后按剩余金额重算',
-                    });
-
-                    const renewalGroup = await tx.orderRenewalGroup.findUnique({
-                        where: {orderId},
-                        select: {id: true, status: true},
-                    });
-                    let renewalResult: any = null;
-                    if (String(renewalGroup?.status || '') === 'SETTLED') {
-                        await this.reverseRenewalBonusesTx({
-                            tx,
-                            orderId,
-                            operatorId,
-                            reason: remark || '部分退款后按剩余金额重算分红',
-                            groupStatusAfter: 'REVERSED',
-                        });
-                        await tx.orderRenewalGroup.update({
-                            where: {id: Number(renewalGroup?.id)},
-                            data: {
-                                status: 'PENDING',
-                                invalidatedBy: null,
-                                invalidatedAt: null,
-                                invalidateReason: null,
-                            },
-                        });
-                        renewalResult = await this.processRenewalAtConfirmTx({
-                            tx,
-                            order: recalculationOrder,
-                            settlementBatchId: rebuilt.settlementBatchId,
-                            operatorId,
-                            mode: 'SETTLE',
-                        });
-                    }
-
-                    await this.afterSettlementAppliedTx({
-                        tx,
-                        orderId,
-                        operatorId,
-                        settlements: rebuilt.settlements || [],
-                        action: 'PARTIAL_REFUND_RECALCULATE',
-                        remark: remark || '部分退款后按剩余金额重算',
-                        logExtra: {
-                            refundAmount,
-                            remainingAmount,
-                            staffLiable,
-                            liableUserIds: staffLiable ? liableUserIds : [],
-                            renewalResult,
-                        },
-                    });
-                    partialSettlementResult = {
-                        settlementBatchId: rebuilt.settlementBatchId,
-                        rebuiltSettlementCount: rebuilt.rebuiltSettlementCount,
-                        renewalResult,
-                    };
-                }
+                partialSettlementResult = await this.recalculatePartialRefundTx(
+                    tx, order, operatorId, refundAmount, remainingAmount, staffLiable, liableUserIds, remark,
+                );
 
                 await this.rollbackOrderMemberBenefitsTx(tx, orderWithPayment, refundAmount);
                 if (isReservedBalanceOrder) {
@@ -6280,81 +6451,7 @@ export class OrdersService {
                 return;
             }
 
-            // 1) 订单状态置 REFUNDED（要“结单状态并标记退款”：这里用 REFUNDED 即“已结单且已退款”）
-            await tx.order.update({
-                where: {id: orderId},
-                data: {status: OrderStatus.REFUNDED},
-            });
-
-            // 2) 当前/历史 dispatch 如果不是终态，可选标记为 COMPLETED（防止继续流转）
-            //    这里按“退款即结束”处理：把非 COMPLETED 的 ACCEPTED/WAIT_ACCEPT/WAIT_ASSIGN/ARCHIVED 统一改为 COMPLETED
-            await tx.orderDispatch.updateMany({
-                where: {
-                    orderId,
-                    status: {
-                        in: [DispatchStatus.WAIT_ASSIGN, DispatchStatus.WAIT_ACCEPT, DispatchStatus.ACCEPTED, DispatchStatus.ARCHIVED],
-                    },
-                },
-                data: {
-                    status: DispatchStatus.COMPLETED,
-                    completedAt: now,
-                    remark: remark ? `REFUND:${remark}` : 'REFUND',
-                },
-            });
-
-            // 2.1) 退款后刷新本单相关参与者工作状态，避免“已接单但退款后仍卡 WORKING”
-            const refundParticipantUserIds = Array.from(
-                new Set(
-                    [
-                        ...((order.dispatches || []).flatMap((d: any) => d?.participants || []) as any[]),
-                        ...((order.settlements || []).map((s: any) => ({
-                            userId: s?.userId,
-                        })) as any[]),
-                    ]
-                        .map((p: any) => Number(p?.userId || 0))
-                        .filter((n: number) => Number.isFinite(n) && n > 0),
-                ),
-            );
-            if (refundParticipantUserIds.length > 0) {
-                await this.refreshPlayerWorkStatusByActiveAcceptedDispatches(tx, refundParticipantUserIds);
-            }
-
-            // 3) 若已经结单产生 settlements：清零陪玩收益（finalEarnings=0，manualAdjustment = -calculatedEarnings）
-            //    这样“清零”且保留 calculatedEarnings 便于追溯
-            if (order.settlements && order.settlements.length > 0) {
-                for (const s of order.settlements) {
-                    await tx.orderSettlement.update({
-                        where: {id: s.id},
-                        data: {
-                            finalEarnings: 0,
-                            manualAdjustment: 0 - Number(s.calculatedEarnings ?? 0),
-                            adjustedBy: operatorId,
-                            adjustedAt: now,
-                            adjustRemark: remark ? `REFUND_CLEAR:${remark}` : 'REFUND_CLEAR',
-                        },
-                    });
-                }
-            }
-
-            // 同步汇总
-            await tx.order.update({
-                where: {id: orderId},
-                data: {
-                    totalPlayerEarnings: 0,
-                },
-            });
-
-            // ✅ 4) 钱包冲正：无论是否已有 settlements，只要订单曾产生收益流水都要回滚
-            await this.wallet.reverseOrderSettlementEarnings({orderId}, tx);
-
-            // ✅ 4.1) 续单分红全额冲正 / 待结算续单置无效
-            await this.reverseRenewalBonusesTx({
-                tx,
-                orderId,
-                operatorId,
-                reason: remark ? `ORDER_REFUNDED:${remark}` : 'ORDER_REFUNDED',
-                groupStatusAfter: 'REVERSED',
-            });
+            await this.reverseFullRefundTx(tx, order, operatorId, now, remark);
 
             // ✅ 5) 退款回滚订单奖励积分（会员等级仅由储值或后台人工调整）
             await this.rollbackOrderMemberBenefitsTx(tx, orderWithPayment, refundAmount);
@@ -12681,6 +12778,7 @@ export class OrdersService {
                 receivableAmount: true,
                 paidAmount: true,
                 settlementBaseAmount: true,
+                refunds: {where: {channel: 'SQB_DUPLICATE_VOID', status: 'SUCCESS'}, select: {amount: true}},
                 createdAt: true,
                 updatedAt: true,
                 paymentTime: true,
@@ -12769,6 +12867,12 @@ export class OrdersService {
             throw new BadRequestException('订单不存在');
         }
 
+        // Correct derived performance and profit only. The paid order and receipt snapshots stay intact.
+        const voided = (order.refunds || []).reduce((n: number, r: any) => n + Number(r.amount), 0);
+        if (voided > 0) {
+            order.paidAmount = this.toAmount2(Math.max(0, Number(order.paidAmount) - voided));
+            order.settlementBaseAmount = order.paidAmount;
+        }
         let settlementRows = Array.isArray(settlements) ? settlements : [];
 
         // ✅ 如果外部没传，就从数据库现有 settlement 重建

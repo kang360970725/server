@@ -1,3 +1,5 @@
+import { MemberModule } from '../member/member.module';
+import { OrdersModule } from '../orders/orders.module';
 import { SqbController } from './sqb.controller';
 import { OperationsController } from './operations.controller';
 import { Module } from '@nestjs/common';
@@ -6,7 +8,7 @@ import { FinanceService } from './finance.service';
 import { PrismaModule } from '../prisma/prisma.module';
 
 @Module({
-    imports: [PrismaModule],
+    imports: [PrismaModule, OrdersModule, MemberModule],
     controllers: [FinanceController, OperationsController, SqbController],
     providers: [FinanceService],
     exports: [FinanceService],

@@ -12,6 +12,25 @@ export function syncMode() {
     ? mode
     : 'off';
 }
+const syncHours = [15, 18, 22];
+const syncMinute = 15;
+export const syncCron = `0 ${syncMinute} ${syncHours.join(',')} * * *`;
+export function syncSchedule() {
+  const from = process.env.SQB_SYNC_FROM;
+  if (
+    syncMode() === 'off' ||
+    !from ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+    !Number.isFinite(Date.parse(from)) ||
+    new Date(from).toISOString().slice(0, 10) !== from
+  )
+    return { from: null, times: [] };
+  return {
+    from,
+    times: syncHours.map((hour) => `${hour}:${syncMinute}`),
+  };
+}
+
 export async function getStatement(day: string) {
   if (syncMode() === 'off')
     throw new ServiceUnavailableException('未配置收钱吧自动同步');

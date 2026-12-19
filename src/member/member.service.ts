@@ -1095,8 +1095,8 @@ export class MemberService {
     transactionId?: string;
     payerOpenid?: string;
     notifyRaw?: any;
-  }) {
-    const order = await this.prisma.memberRechargeOrder.findUnique({
+  }, internal?: {tx: Prisma.TransactionClient; receivedAt: Date; remark: string}) {
+    const order = await (internal?.tx ?? this.prisma).memberRechargeOrder.findUnique({
       where: { rechargeNo },
     });
     if (!order) throw new NotFoundException('充值订单不存在');
@@ -1105,9 +1105,9 @@ export class MemberService {
     // 支付通知可能跨日到达，归属支付成功日而非回调处理日；人工充值使用操作时间。
     const notifiedTime = order.channel !== 'MANUAL' && typeof payload.notifyRaw?.success_time === 'string'
       ? new Date(payload.notifyRaw.success_time) : null;
-    const paidAt = notifiedTime && Number.isFinite(notifiedTime.getTime()) ? notifiedTime : new Date();
+    const paidAt = internal?.receivedAt ?? (notifiedTime && Number.isFinite(notifiedTime.getTime()) ? notifiedTime : new Date());
 
-    return this.prisma.$transaction(async (tx) => {
+    const settle = async (tx: Prisma.TransactionClient) => {
       await this.ensureUserAssets(order.userId, tx as any);
 
       const settled = await tx.memberRechargeOrder.update({
@@ -1128,7 +1128,7 @@ export class MemberService {
         bizType: 'MEMBER_RECHARGE' as any,
         sourceType: 'MEMBER_RECHARGE_ORDER',
         sourceId: walletSourceId * 10 + 1,
-        remark: `会员充值本金 ${this.toAmount(order.payAmount).toFixed(2)} 元`,
+        remark: internal?.remark ?? `会员充值本金 ${this.toAmount(order.payAmount).toFixed(2)} 元`,
       }, tx as any);
 
       if (this.toAmount(order.bonusAmount) > 0) {
@@ -1194,7 +1194,25 @@ export class MemberService {
       }
 
       return settled;
+    };
+    return internal ? settle(internal.tx) : this.prisma.$transaction(settle);
+  }
+
+
+  // The customer already paid in the original SQB transaction. No new payment request or promotional bonus.
+  async creditSqbBalanceTx(tx: Prisma.TransactionClient, input: {
+    userId: number; operatorId: number; cents: number; lineKey: string; receivedAt: Date; reference: string; remark: string;
+  }) {
+    const {userId, operatorId, cents, lineKey, receivedAt, reference, remark} = input;
+    if (!Number.isSafeInteger(cents) || cents <= 0) throw new BadRequestException('客户多付金额无效');
+    const amount = cents / 100;
+    const rechargeNo = 'RC-SQB-' + lineKey.slice(0, 48);
+    await tx.memberRechargeOrder.create({
+      data: { rechargeNo, userId, amount, payAmount: amount, grantedAmount: amount, channel: 'MANUAL', operatorId, remark },
     });
+    return this.settleRechargeSuccess(rechargeNo, {
+      notifyRaw: {channel: 'MANUAL', sqbBalanceKey: lineKey, reference, operatorId},
+    }, {tx, receivedAt, remark});
   }
 
   async manualRecharge(input: {

@@ -2,7 +2,7 @@ import { SqbController } from './sqb.controller';
 import { shanghaiReceiptDay } from './receipt-reconciliation';
 import * as worker from './sqb-worker';
 describe('scheduled statements', () => {
-  const day = shanghaiReceiptDay(new Date(Date.now() - 2 * 86400000));
+  const day = '2026-12-18';
   const file = Buffer.from(
     [
       '交易完成时间,商户流水号,收款金额,支付手续费,结算金额,门店号',
@@ -12,6 +12,7 @@ describe('scheduled statements', () => {
   );
   const saved = process.env;
   beforeEach(() => {
+    jest.useFakeTimers({ now: new Date('2026-12-20T15:15:00+08:00') });
     process.env = {
       ...saved,
       SQB_STORE_NO: '001',
@@ -19,9 +20,11 @@ describe('scheduled statements', () => {
       SQB_WORKER_SECRET: 'x'.repeat(32),
       SQB_SYNC_MODE: 'preview',
     };
+    delete process.env.SQB_SYNC_FROM;
     jest.spyOn(worker, 'getStatement').mockResolvedValue(file);
   });
   afterEach(() => {
+    jest.useRealTimers();
     process.env = saved;
     jest.restoreAllMocks();
   });
@@ -62,7 +65,7 @@ describe('scheduled statements', () => {
     );
     expect(db.$transaction).not.toHaveBeenCalled();
   });
-  it('saves only confirmed previews, reloads the difference and ignores retries', async () => {
+  it('saves only confirmed previews, reloads the difference and rejects retries before download', async () => {
     const { db, c } = setup();
     const preview = await c.sync(actor, { day, mode: 'preview' });
     const confirm = {
@@ -78,14 +81,16 @@ describe('scheduled statements', () => {
     db.sqbStatementLine.findMany.mockImplementation(
       async () => db.sqbStatementLine.createMany.mock.calls[0]?.[0].data || [],
     );
-    db.sqbStatementLine.count.mockResolvedValue(1);
     expect(await c.sync(actor, confirm)).toMatchObject({ added: 1 });
+    db.sqbStatementLine.findFirst.mockResolvedValue({ key: 'existing' });
     expect(await c.list({ day })).toMatchObject({
       count: 1,
+      syncBlocked: true,
       difference: 1234,
       rows: [{ status: 'billOnly' }],
     });
-    expect(await c.sync(actor, confirm)).toMatchObject({ added: 0 });
+    await expect(c.sync(actor, confirm)).rejects.toThrow('无需重复抓取');
+    expect(worker.getStatement).toHaveBeenCalledTimes(1);
     expect(db.sqbStatementLine.createMany).toHaveBeenCalledTimes(1);
     expect(db.financeDailyReceipt.create).toHaveBeenCalledTimes(1);
   });
@@ -159,6 +164,106 @@ describe('scheduled statements', () => {
     expect(db.financeDailyReceipt.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ day, operatorId: 0, gross: 12.34 }),
     });
+  });
+  it('skips an existing day even without lines or when the daily summary is missing', async () => {
+    const { db, c } = setup();
+    process.env.SQB_SYNC_FROM = day;
+    db.financeDailyReceipt.findFirst.mockImplementation(({ where }) =>
+      where.day === day ? { version: 1 } : null,
+    );
+    db.sqbStatementLine.findFirst.mockResolvedValue({ key: 'existing' });
+    expect(await c.list({ day })).toMatchObject({
+      count: 0,
+      syncBlocked: true,
+      syncBlockedReason: expect.stringContaining('已有日账'),
+      syncSchedule: { from: day, times: ['15:15', '18:15', '22:15'] },
+    });
+    await expect(c.sync(actor, { day, mode: 'preview' })).rejects.toThrow(
+      '无需重复抓取',
+    );
+    process.env.SQB_SYNC_MODE = 'import';
+    await expect(
+      c.sync(actor, { day: '2026-12-19', mode: 'import' }),
+    ).rejects.toThrow('无需重复抓取');
+    await c.scheduledSync();
+    expect(worker.getStatement).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  it('blocks a simultaneous attempt, retries failures and expires only valid previews', async () => {
+    const { db, c } = setup();
+    const preview = () => c.sync(actor, { day, mode: 'preview' });
+    jest
+      .mocked(worker.getStatement)
+      .mockRejectedValueOnce(new Error('采集失败'))
+      .mockResolvedValueOnce(
+        Buffer.from(
+          '交易完成时间,商户流水号,收款金额,支付手续费,结算金额,门店号\n',
+        ),
+      );
+    const pending = preview();
+    await expect(preview()).rejects.toThrow('正在同步');
+    await expect(pending).rejects.toThrow('采集失败');
+    await expect(preview()).rejects.toThrow('成功交易');
+    const first = await preview();
+    expect((await preview()).confirmation).toBe(first.confirmation);
+    expect(worker.getStatement).toHaveBeenCalledTimes(3);
+    jest.advanceTimersByTime(15 * 60_000);
+    expect((await preview()).confirmation).toBe(first.confirmation);
+    expect(worker.getStatement).toHaveBeenCalledTimes(4);
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  it('revalidates current order amounts when confirming a cached workbook', async () => {
+    const { db, c } = setup();
+    const preview = await c.sync(actor, { day, mode: 'preview' });
+    jest
+      .spyOn(c as any, 'receipts')
+      .mockResolvedValue([
+        { id: 'new', time: day + ' 00:01:00', cents: 1234, refs: [] },
+      ]);
+    await expect(
+      c.sync(actor, {
+        day,
+        mode: 'confirmPreview',
+        confirmation: preview.confirmation,
+      }),
+    ).rejects.toThrow('重新试算');
+    expect(worker.getStatement).toHaveBeenCalledTimes(1);
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  it('enforces the same Shanghai date limits in list and sync', async () => {
+    const { c } = setup();
+    jest.setSystemTime(new Date('2026-12-20T14:59:59+08:00'));
+    const yesterday = shanghaiReceiptDay(new Date(Date.now() - 86400000));
+    expect(await c.list({ day: yesterday })).toMatchObject({
+      syncBlocked: true,
+    });
+    await expect(
+      c.sync(actor, { day: yesterday, mode: 'preview' }),
+    ).rejects.toThrow('15:00');
+    jest.advanceTimersByTime(1000);
+    expect(await c.list({ day: yesterday })).toMatchObject({
+      syncBlocked: false,
+    });
+    expect(await c.list({ day: '2026-12-13' })).toMatchObject({
+      syncBlocked: false,
+    });
+    expect(await c.list({ day: '2026-12-12' })).toMatchObject({
+      syncBlocked: true,
+    });
+    expect(worker.getStatement).not.toHaveBeenCalled();
+  });
+  it('returns no schedule without enabled credentials and a valid start day', async () => {
+    expect(worker.syncCron).toBe('0 15 15,18,22 * * *');
+    const { c } = setup();
+    process.env.SQB_SYNC_FROM = '2026-02-30';
+    const disabled = { from: null, times: [] };
+    expect((await c.list({ day })).syncSchedule).toEqual(disabled);
+    await c.scheduledSync();
+    process.env.SQB_SYNC_FROM = day;
+    delete process.env.SQB_WORKER_SECRET;
+    expect((await c.list({ day })).syncSchedule).toEqual(disabled);
+    await c.scheduledSync();
+    expect(worker.getStatement).not.toHaveBeenCalled();
   });
   it('does nothing without explicit configuration', async () => {
     const { c } = setup();

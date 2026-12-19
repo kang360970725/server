@@ -90,6 +90,23 @@ describe('statement evidence', () => {
       { kind: 'later', confirmable: false },
     ]);
   });
+  it('distinguishes multiple leads for one discrepancy without counting it twice', () => {
+    const source = order(1, 3000);
+    const linked = [2, 3].map((id) => ({
+      ...order(id, 3000),
+      ...bill('paid' + id, 3000),
+      status: 'offset',
+    }));
+    const result = analyse(day, [source, ...linked], meta, [
+      bill('next1', 3000, '10:00:00', '2026-12-19'),
+      bill('next2', 3000, '10:30:00', '2026-12-19'),
+    ]);
+    expect(result.cards).toHaveLength(4);
+    expect(new Set(result.cards.map((c) => c.id)).size).toBe(4);
+    const shown = result.cards.filter((c) => result.plan.includes(c.id));
+    expect(shown).toHaveLength(1);
+    expect(shown[0].difference).toBe(-3000);
+  });
   it('never clears unequal groups or altered members', () => {
     const rows = [order(1, 50400), order(2, 32000), bill('b', 84000)];
     expect(analyse(day, rows, meta).cards[0]).toMatchObject({

@@ -137,8 +137,12 @@ describe('unresolved discrepancies', () => {
         findMany: async () => records,
         create: async ({ data }: any) => records.push(data),
       },
-      sqbStatementLine: { groupBy: async () => [{ day }, { day: paidDay }] },
+      sqbStatementLine: {
+        groupBy: async () => [{ day }, { day: paidDay }],
+        findMany: async () => [],
+      },
       sqbReview: {
+        findFirst: async () => undefined,
         groupBy: async () => [],
         createMany: jest.fn(async ({ data }) => reviews.push(...data)),
       },

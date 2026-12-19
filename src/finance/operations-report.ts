@@ -77,6 +77,7 @@ type Statement = {
 };
 function isSqb(row: Flow) {
   const channels = new Set([
+    'SQB_DUPLICATE_VOID',
     'SHOUQIANBA_WAP',
     'MANUAL_SHOUQIANBA',
     'MANUAL_CONFIRMED',
@@ -105,7 +106,7 @@ export function reconcileMonth(
     const s = sums.get(row.day) || { gross: 0, refund: 0, count: 0 };
     if (row.kind === 'income') s.gross += row.cents;
     else s.refund += row.cents;
-    s.count++;
+    s.count += row.channel === 'SQB_DUPLICATE_VOID' ? -1 : 1;
     sums.set(row.day, s);
   }
   return Array.from({ length: days }, (_, i) => {
@@ -161,8 +162,12 @@ async function readFlows(
  UNION ALL SELECT DATE_FORMAT(paidAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'income','会员充值',rechargeNo,
  IF(channel<>'MANUAL' AND JSON_TYPE(JSON_EXTRACT(notifyRaw,'$.amount.total'))='INTEGER',JSON_UNQUOTE(JSON_EXTRACT(notifyRaw,'$.amount.total'))/100,payAmount),channel
  FROM member_recharge_orders WHERE status='SUCCESS'
+ UNION ALL SELECT h.day,'income','客服余额留存',h.reference,CAST(JSON_UNQUOTE(JSON_EXTRACT(h.snapshot,'$.balance.cents')) AS DECIMAL(12,2))/100,'MANUAL'
+ FROM sqb_follow_ups h WHERE h.action='balance_note'
+ AND NOT EXISTS (SELECT 1 FROM sqb_follow_ups c WHERE c.caseId=h.caseId AND c.action='balance_credit')
  UNION ALL SELECT DATE_FORMAT(createdAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'income','线下费用实收',CONCAT('OFF-',id),amount,'EXTERNAL' FROM offline_fee_bill_payments WHERE source='EXTERNAL'
- UNION ALL SELECT DATE_FORMAT(refundedAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'refund','订单退款',refundNo,amount,channel FROM order_refunds WHERE status='SUCCESS' AND channel NOT IN ('BALANCE','CUSTOMER_SERVICE_BALANCE')
+ UNION ALL SELECT DATE_FORMAT(refundedAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'refund','订单退款',refundNo,amount,channel FROM order_refunds WHERE status='SUCCESS' AND channel NOT IN ('BALANCE','CUSTOMER_SERVICE_BALANCE','SQB_DUPLICATE_VOID')
+ UNION ALL SELECT JSON_UNQUOTE(JSON_EXTRACT(raw,'$.day')),'income','重复派单冲减（未向客户退款）',refundNo,-amount,channel FROM order_refunds WHERE status='SUCCESS' AND channel='SQB_DUPLICATE_VOID'
  UNION ALL SELECT DATE_FORMAT(createdAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'refund','充值退款',refundNo,actualRefundAmount,'RECHARGE_REFUND' FROM member_recharge_refunds WHERE status='SUCCESS'
  UNION ALL SELECT DATE_FORMAT(createdAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'staff','钱包出款',CONCAT('TX-',id,' / UID-',userId),amount,'WALLET' FROM wallet_transactions WHERE bizType='WITHDRAW_PAYOUT' AND direction='OUT' AND status='AVAILABLE'
 ${includeExpenses ? Prisma.sql` UNION ALL SELECT paidOn,'other',category,CONCAT('ZC-',id,IFNULL(CONCAT(' / ',paymentRef),'')),amount,'EXPENSE' FROM finance_expenses WHERE status='PAID'` : Prisma.empty}
