@@ -52,3 +52,42 @@ describe('OrdersService partial refund settlement policy', () => {
     );
   });
 });
+
+describe('manual hourly order with a separate supplement', () => {
+  function fixture(lockedRefund = 10) {
+    const order = {
+      id: 8, status: 'COMPLETED_PENDING_CONFIRM', isPaid: true, paidAmount: 160,
+      projectSnapshot: { billingMode: 'HOURLY' }, customerUserId: null,
+      latestPayment: {id: 1, channel: 'MANUAL_CONFIRMED', status: 'SUCCESS', amount: 100},
+      settlements: [], dispatches: [],
+    };
+    const tx = {
+      $queryRaw: jest.fn(),
+      order: { findUnique: async () => order, update: jest.fn() },
+      orderRefund: { aggregate: async () => ({_sum: {amount: lockedRefund}}), create: jest.fn(async ({data}: any) => ({...data, id: 33})) },
+    };
+    const service = Object.assign(Object.create(OrdersService.prototype), {
+      prisma: {
+        order: tx.order, orderRefund: {aggregate: async () => ({_sum: {amount: 10}})},
+        memberPointAccount: {findUnique: jest.fn()}, $transaction: (cb: any) => cb(tx),
+      },
+      logOrderAction: jest.fn(), getOrderDetail: jest.fn(), rollbackOrderMemberBenefitsTx: jest.fn(),
+      reverseMemberBalanceLotsTx: jest.fn(), rebuildPerformanceAndFinanceByOrderId: jest.fn(),
+    });
+    return {service, tx};
+  }
+  it('counts the supplement and retains the order for the remaining service', async () => {
+    const {service, tx} = fixture();
+    await service.refundOrder(8, 9, '时长不足', {staffLiable: false, refundAmount: 105.25});
+    expect(tx.orderRefund.create).toHaveBeenCalledWith({data: expect.objectContaining({
+      amount: 105.25, refundType: 'PARTIAL', status: 'MANUAL_REQUIRED', remainingAmount: 44.75,
+    })});
+    expect(tx.order.update).toHaveBeenCalledWith({where: {id: 8}, data: {settlementBaseAmount: 44.75}});
+  });
+  it('rejects concurrent changes and over-refunds', async () => {
+    const {service, tx} = fixture(20);
+    await expect(service.refundOrder(8, 9, '差额', {staffLiable: false, refundAmount: 10})).rejects.toThrow('已变化');
+    await expect(service.refundOrder(8, 9, '差额', {staffLiable: false, refundAmount: 151})).rejects.toThrow('不能超过');
+    expect(tx.orderRefund.create).not.toHaveBeenCalled();
+  });
+});

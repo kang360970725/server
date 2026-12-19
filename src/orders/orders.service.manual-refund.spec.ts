@@ -53,6 +53,22 @@ describe('OrdersService confirmManualRefund', () => {
     }));
   });
 
+  it('confirms a partial manual refund while keeping the original dispatch open', async () => {
+    const { service, orderRefund } = createService({
+      ...pendingRefund, refundType: 'PARTIAL', remainingAmount: 52,
+      order: { ...pendingRefund.order, status: 'COMPLETED_PENDING_CONFIRM' },
+    });
+    await expect(service.confirmManualRefund(303, 9, '差额凭证')).resolves.toMatchObject({ status: 'SUCCESS' });
+    expect(orderRefund.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('still rejects a full refund with an inconsistent order status', async () => {
+    const { service } = createService({
+      ...pendingRefund, refundType: 'FULL', order: { ...pendingRefund.order, status: 'COMPLETED' },
+    });
+    await expect(service.confirmManualRefund(303, 9, '凭证')).rejects.toThrow('订单状态异常');
+  });
+
   it('is idempotent after the same manual refund was already confirmed', async () => {
     const { service, prisma, orderRefund } = createService({
       ...pendingRefund,

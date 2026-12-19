@@ -3697,6 +3697,17 @@ export class OrdersService {
      * 订单详情（含钱包真实收益 & 对账提示）
      * -----------------------------*/
 
+    // Prefer the receipt snapshot when a negotiated basis is higher than the new payment.
+    private async needsHourlyNetBasis(db: Pick<PrismaService, 'orderReceipt'>, order: any) {
+        if (order.customerUserId || order.isGifted || order.balanceSettlementMode === 'RESERVE_CAPTURE'
+            || this.getBillingModeFromOrder(order) !== BillingMode.HOURLY) return false;
+        if (order.refunds?.length || Number(order.paidAmount) > Number(order.settlementBaseAmount ?? 0)) return true;
+        if (Number(order.paidAmount) >= Number(order.settlementBaseAmount ?? 0)) return false;
+        return Boolean(await db.orderReceipt.findFirst({
+            where: {orderId: order.id, kind: 'SUPPLEMENT'}, select: {id: true},
+        }));
+    }
+
     async getOrderDetail(id: number) {
         // ===========================
         // 1️⃣ 查询订单 + 结算（参考）
@@ -4111,6 +4122,7 @@ export class OrdersService {
 
         return {
             ...order,
+            hourlyNetBasis: await this.needsHourlyNetBasis(this.prisma, order),
             orderSourceLabel,
             paymentChannel,
             paymentChannelLabel: paymentChannel ? paymentChannelLabelMap[paymentChannel] || paymentChannel : null,
@@ -5882,6 +5894,7 @@ export class OrdersService {
         const order: any = await this.prisma.order.findUnique({
             where: {id: orderId},
             include: {
+                project: {select: {billingMode: true}},
                 dispatches: {
                     select: {
                         id: true,
@@ -5967,11 +5980,17 @@ export class OrdersService {
             ? ((order as any).payments || []).filter((item: any) => String(item?.status || '') === OrderPayStatus.SUCCESS)
             : [];
         const heldReservedAmount = isHeldReservedBalanceOrder ? this.toAmount2(Number(reservation?.reservedAmount || 0)) : 0;
+        // 人工小时单的 latestPayment 可能只记录首款，补收另存于 OrderReceipt。
+        const manualHourly = !order.customerUserId && !order.isGifted && !isReservedBalanceOrder
+            && this.getBillingModeFromOrder(order) === BillingMode.HOURLY
+            && ['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL'].includes(latestPaymentChannel);
         const paidTotalForRefund = isHeldReservedBalanceOrder
             ? heldReservedAmount
             : isReservedBalanceOrder
               ? reservedBalancePayments.reduce((sum: number, item: any) => sum + Number(item.amount || 0), 0)
-              : Number((orderWithPayment as any)?.latestPayment?.amount ?? order.paidAmount ?? order.receivableAmount ?? order.finalPayableAmount ?? 0);
+              : manualHourly && Number(order.paidAmount) > 0
+                ? Number(order.paidAmount)
+                : Number((orderWithPayment as any)?.latestPayment?.amount ?? order.paidAmount ?? order.receivableAmount ?? order.finalPayableAmount ?? 0);
         const latestPaymentAmountFen = this.toAmountFen(paidTotalForRefund);
         if ((shouldAutoRefund || shouldRefundBalance || isHeldReservedBalanceOrder) && latestPaymentAmountFen <= 0) {
             throw new BadRequestException('订单支付金额异常，无法发起退款');
@@ -6082,6 +6101,17 @@ export class OrdersService {
         const penaltyWarnings: string[] = [];
 
         await this.prisma.$transaction(async (tx) => {
+            if (manualHourly && !tournamentEntry) {
+                await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
+                const locked = await tx.order.findUnique({where: {id: orderId}, select: {paidAmount: true, status: true}});
+                const current = await tx.orderRefund.aggregate({
+                    where: {orderId, status: {in: ['SUCCESS', 'MANUAL_REQUIRED']}}, _sum: {amount: true},
+                });
+                if (!locked || locked.status !== order.status || Number(locked.paidAmount) !== Number(order.paidAmount)
+                    || this.toAmount2(Number(current._sum.amount || 0)) !== previouslyRefundedAmount) {
+                    throw new ConflictException('订单或退款金额已变化，请刷新后重试');
+                }
+            }
             if (tournamentEntry) {
                 await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
                 const ticket = await lockTournamentTicket(tx, orderId);
@@ -7459,7 +7489,9 @@ export class OrdersService {
         if (String(existing.status) !== 'MANUAL_REQUIRED') {
             throw new BadRequestException('该退款记录不是待人工退款状态');
         }
-        if (String(existing?.order?.status || '') !== OrderStatus.REFUNDED) {
+        // 部分退款保留原订单状态。只闭合已登记的退款，不再次冲正。
+        const partial = existing.refundType === 'PARTIAL' && Number(existing.remainingAmount) > 0;
+        if (!existing.order || (!partial && existing.order.status !== OrderStatus.REFUNDED)) {
             throw new BadRequestException('订单状态异常，请先核查订单退款状态');
         }
 
@@ -9386,10 +9418,16 @@ export class OrdersService {
                 scope: 'COMPLETED_AND_ARCHIVED',
             });
 
-            // 仅储值小时单按最终实际扣款结算；玩法单/保底单继续沿用历史结算基数选择。
-            const settlementBaseMode =
-                isReservedBalanceOrder && billingMode === BillingMode.HOURLY ? 'PAID_AMOUNT' : this.normalizeSettlementBaseMode(dto?.settlementBaseMode);
-            const chosenSettlementBaseAmount = this.getSettlementBaseAmountForConfirmation(latestOrder, settlementBaseMode);
+            // 补收和退差额以锁内重读为准，兼容旧客户端及自动结单。
+            const useNetPaid = await this.needsHourlyNetBasis(tx, latestOrder);
+            const refunded = useNetPaid ? this.toDecimal2((latestOrder.refunds || []).reduce(
+                (sum: number, row: any) => sum + Number(row.amount), 0,
+            )) : 0;
+            const settlementBaseMode = useNetPaid || (isReservedBalanceOrder && billingMode === BillingMode.HOURLY)
+                ? 'PAID_AMOUNT' : this.normalizeSettlementBaseMode(dto?.settlementBaseMode);
+            const chosenSettlementBaseAmount = this.toDecimal2(
+                this.getSettlementBaseAmountForConfirmation(latestOrder, settlementBaseMode) - refunded,
+            );
 
             if (!Number.isFinite(chosenSettlementBaseAmount) || chosenSettlementBaseAmount <= 0) {
                 throw new BadRequestException('订单结算基数非法');

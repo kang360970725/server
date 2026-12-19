@@ -7,7 +7,18 @@ import { shanghaiReceiptDay } from '../src/finance/receipt-reconciliation';
 
 if (process.env.DATABASE_URL !== 'mysql://root@127.0.0.1:33389/bluecat_rental_test') throw new Error('Refusing non-disposable database');
 const db = new PrismaClient();
-const orders: any = new OrdersService(db as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any);
+const orders: any = new OrdersService(
+  db as any,
+  {} as any, // wallet
+  {} as any, // notifications
+  {} as any, // mini subscribe messages
+  {} as any, // penalties
+  {} as any, // system config
+  {} as any, // staff rules
+  {} as any, // WeChat Pay
+  {} as any, // staff activity
+  {} as any, // Shouqianba
+);
 const finance = new FinanceService(db as any);
 async function main() {
   const suffix = Date.now();

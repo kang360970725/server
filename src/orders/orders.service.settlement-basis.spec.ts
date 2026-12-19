@@ -43,12 +43,15 @@ describe('hourly order settlement basis after supplementary collection', () => {
 
 describe('confirming a supplemented non-member hourly order', () => {
     it.each([
-        ['PAID_AMOUNT', 160],
-        ['SETTLEMENT_BASE_AMOUNT', 100],
-    ])('completes with %s as the settlement basis', async (mode, expected) => {
+        ['PAID_AMOUNT', 0, 160],
+        ['SETTLEMENT_BASE_AMOUNT', 0, 160],
+        [undefined, 0, 160],
+        ['PAID_AMOUNT', 25.35, 134.65],
+        ['SETTLEMENT_BASE_AMOUNT', 60, 100],
+    ] as const)('uses net receipts with mode %s and refund %s', async (mode, refund, expected) => {
         const order = {
             id: 7, status: 'COMPLETED_PENDING_CONFIRM', paidAmount: 100, settlementBaseAmount: 100,
-            isPaid: true, customerUserId: null, projectSnapshot: { billingMode: 'HOURLY' },
+            isPaid: true, customerUserId: null, refunds: refund ? [{amount: refund}] : [], projectSnapshot: { billingMode: 'HOURLY' },
         };
         const tx = { order: { update: jest.fn() } };
         const service = Object.assign(Object.create(OrdersService.prototype), {
@@ -73,5 +76,18 @@ describe('confirming a supplemented non-member hourly order', () => {
             mode: 'FINAL_CONFIRM',
             order: expect.objectContaining({ paidAmount: 160, settlementBaseAmount: expected }),
         }));
+    });
+});
+
+describe('discounted non-member hours', () => {
+    it('recognizes a separate supplement below the list price without changing untouched discounted orders', async () => {
+        const service = Object.create(OrdersService.prototype);
+        const order = {id: 8, paidAmount: 140, settlementBaseAmount: 150, projectSnapshot: {billingMode: 'HOURLY'}};
+        const findFirst = jest.fn().mockResolvedValueOnce({id: 1}).mockResolvedValueOnce(null);
+        const db = {orderReceipt: {findFirst}};
+        await expect(service.needsHourlyNetBasis(db, order)).resolves.toBe(true);
+        await expect(service.needsHourlyNetBasis(db, order)).resolves.toBe(false);
+        await expect(service.needsHourlyNetBasis(db, {...order, customerUserId: 12})).resolves.toBe(false);
+        expect(findFirst).toHaveBeenCalledTimes(2);
     });
 });
