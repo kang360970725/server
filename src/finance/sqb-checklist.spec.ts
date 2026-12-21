@@ -117,7 +117,41 @@ it('12/14 separates missing prior statement, price gap, and exact joint payment'
   ]);
   expect(tasks[0].reason.join('')).toContain('2026-12-13');
   expect(tasks[4].title).toContain('合并');
-  expect(tasks[1].reason.join()).toContain('2026-12-15 19:09:33');
+  expect(tasks[1].title).toContain('存单续派');
+  expect(tasks[1].reason.join()).toContain('2026-12-15 19:09:33 续派');
+});
+it.each([
+  ['00:04:00', '01:12:33', 388],
+  ['19:29:51', '21:45:07', 258],
+] as const)(
+  '12/14 direct completion at %s is not storage or resumption',
+  (start, end, yuan) => {
+    const { order, at, check } = replay('2026-12-14');
+    const { m } = order(1, yuan, start);
+    Object.assign(m.dispatches[0], {
+      archivedAt: at(end),
+      completedAt: at(end),
+    });
+    const [task] = check(-yuan);
+    expect(task.events.some((e) => e.label.endsWith(' 完成'))).toBe(true);
+    expect(task.events.some((e) => e.label.endsWith(' 存单'))).toBe(false);
+    expect(task.reason.join('')).not.toMatch(/存单|续派/);
+    m.dispatches.push({ assignedAt: at('23:00:00'), participants: [] });
+    const [again] = check(-yuan);
+    expect(again.title + again.reason.join('')).not.toMatch(/存单|续派/);
+  },
+);
+it('storage before completion is preserved without claiming a later dispatch', () => {
+  const { order, at, check } = replay('2026-12-14');
+  const { m } = order(1, 388, '19:00:00');
+  Object.assign(m.dispatches[0], {
+    archivedAt: at('20:00:00'),
+    completedAt: at('22:00:00'),
+  });
+  const [task] = check(-388);
+  expect(task.events.some((e) => e.label.endsWith(' 存单'))).toBe(true);
+  expect(task.reason.join('')).toContain('20:00:00 存单');
+  expect(task.reason.join('')).not.toContain('续派');
 });
 it('12/19 traces the old hourly supplement, refund split, upgrade and unclaimed payment once', async () => {
   const { order, flow, at, rows, check, trial } = replay('2026-12-19');

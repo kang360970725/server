@@ -39,6 +39,10 @@ export const checklistSelect = {
   },
 } satisfies Prisma.OrderSelect;
 type Meta = Prisma.OrderGetPayload<{ select: typeof checklistSelect }>;
+// Direct completion sets both timestamps to the same instant. A stored
+// round can subsequently be closed (for example, by a refund).
+const wasArchived = (d: Meta['dispatches'][number]) =>
+  !!d.archivedAt && (!d.completedAt || +d.archivedAt < +d.completedAt);
 const clock = (s: string) => Date.parse(s.replace(' ', 'T') + '+08:00');
 const local = (at: Date) =>
   new Date(+at + 28800000).toISOString().slice(0, 19).replace('T', ' ');
@@ -231,7 +235,7 @@ export function buildChecklist(
             time: local(d.assignedAt),
             label: serial + ' 派单',
           });
-        if (d.archivedAt && (!d.completedAt || +d.archivedAt < +d.completedAt))
+        if (wasArchived(d))
           task.events.push({
             time: local(d.archivedAt),
             label: serial + ' 存单',
@@ -600,7 +604,7 @@ export function buildChecklist(
             : prior + ' 缺少账单，尚不能排除跨日付款。'),
       );
     const rounds = order(r)?.dispatches || [];
-    const archived = rounds.find((d) => d.archivedAt);
+    const archived = rounds.find(wasArchived);
     const resumed =
       archived && rounds.find((d) => d.assignedAt > archived.archivedAt);
     if (archived)
@@ -608,7 +612,9 @@ export function buildChecklist(
         local(archived.archivedAt) +
           ' 存单' +
           (resumed ? '，' + local(resumed.assignedAt) + ' 续派' : '') +
-          '。请核对原款凭证，不重复计算续派。',
+          (resumed
+            ? '。请核对原款凭证，不重复计算续派。'
+            : '。请核对原款凭证。'),
       );
     if (early && !days.includes(prior))
       reason.push(
