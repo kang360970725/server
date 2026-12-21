@@ -1,3 +1,4 @@
+import { isStored, storedFields } from './payment-source';
 import type { Prisma } from '@prisma/client';
 import { Injectable } from '@nestjs/common';
 import { ReceiptItem, receiptRange, reconcileReceipts } from './receipt-reconciliation';
@@ -758,7 +759,7 @@ export class FinanceService {
             const [orders, snapshots, recharges, refunds, balances] = await Promise.all([
                 tx.order.findMany({
                     where: { paymentTime: timeWhere, isPaid: true, isGifted: false },
-                    select: { id: true, autoSerial: true, orderSource: true, status: true, paidAmount: true, paymentTime: true,
+                    select: { ...storedFields, id: true, autoSerial: true, orderSource: true, status: true, paidAmount: true, paymentTime: true,
                         dispatcherId: true, dispatcher: { select: { name: true, userType: true } },
                         refunds: { where: { status: { in: ['SUCCESS', 'MANUAL_REQUIRED'] } },
                             select: { status: true, amount: true, refundedAt: true } },
@@ -775,7 +776,7 @@ export class FinanceService {
                 tx.orderRefund.findMany({
                     where: { status: 'SUCCESS', refundedAt: timeWhere },
                     select: { id: true, refundNo: true, externalRefundId: true, orderId: true, amount: true, channel: true, refundedAt: true,
-                        order: { select: { autoSerial: true, orderSource: true, status: true, dispatcherId: true,
+                        order: { select: { ...storedFields, autoSerial: true, orderSource: true, status: true, dispatcherId: true,
                             dispatcher: { select: { name: true, userType: true } },
                             latestPayment: { select: { paymentNo: true, clientSn: true, providerSn: true, transactionId: true } } } } },
                 }),
@@ -788,7 +789,7 @@ export class FinanceService {
             const snapshotOrders = snapshotOrderIds.length
                 ? await tx.order.findMany({
                     where: { id: { in: snapshotOrderIds } },
-                    select: { id: true, status: true,
+                    select: { ...storedFields, id: true, status: true,
                         refunds: { where: { status: { in: ['SUCCESS', 'MANUAL_REQUIRED'] } },
                             select: { status: true, amount: true, refundedAt: true } },
                         latestPayment: { select: {
@@ -797,7 +798,7 @@ export class FinanceService {
                 })
                 : [];
             const snapshotOrderMap = new Map(snapshotOrders.map((item) => [item.id, {
-                payment: item.latestPayment,
+                stored: isStored(item), payment: item.latestPayment,
                 orderStatus: item.status,
                 refundStatus: item.refunds?.some((refund) => refund.status === 'SUCCESS') ? 'SUCCESS'
                     : item.refunds?.some((refund) => refund.status === 'MANUAL_REQUIRED') ? 'MANUAL_REQUIRED' : null,
@@ -811,7 +812,7 @@ export class FinanceService {
                 receiptId: `ORDER:${o.id}`, kind: 'INITIAL', orderId: o.id, autoSerial: o.autoSerial,
                 paymentTime: o.paymentTime!, paidAmount: Number(o.paidAmount),
                 orderSource: o.orderSource || 'CUSTOMER_SERVICE_MANUAL',
-                channel: o.latestPayment?.channel || (o.orderSource === 'MINIAPP_SELF_SERVICE' ? 'MINIAPP_WECHAT' : 'MANUAL_SHOUQIANBA'),
+                channel: isStored(o) ? 'BALANCE' : o.latestPayment?.channel || (o.orderSource === 'MINIAPP_SELF_SERVICE' ? 'MINIAPP_WECHAT' : 'MANUAL_SHOUQIANBA'),
                 paymentNo: o.latestPayment?.paymentNo, clientSn: o.latestPayment?.clientSn,
                 providerSn: o.latestPayment?.providerSn, transactionId: o.latestPayment?.transactionId,
                 orderStatus: o.status,
@@ -825,7 +826,7 @@ export class FinanceService {
                 const payment = snapshotOrder?.payment;
                 items.push({
                     receiptId: s.receiptKey, kind: s.kind, orderId: s.orderId, autoSerial: s.autoSerial,
-                    paymentTime: s.paidAt, paidAmount: Number(s.amount), orderSource: s.orderSource, channel: s.channel,
+                    paymentTime: s.paidAt, paidAmount: Number(s.amount), orderSource: s.orderSource, channel: snapshotOrder?.stored ? 'BALANCE' : s.channel,
                     paymentNo: payment?.paymentNo, clientSn: payment?.clientSn,
                     providerSn: payment?.providerSn, transactionId: payment?.transactionId,
                     orderStatus: snapshotOrder?.orderStatus,
@@ -860,7 +861,7 @@ export class FinanceService {
                     receiptId: `REFUND:${r.id}`, refundNo:r.refundNo, externalRefundId:r.externalRefundId, kind: 'REFUND', orderId: r.orderId,
                     autoSerial: r.order.autoSerial, paymentTime: r.refundedAt!, paidAmount: -Number(r.amount),
                     refundAmount: Number(r.amount), refundStatus: 'SUCCESS', orderStatus: r.order.status,
-                    channel: r.channel, orderSource: r.order.orderSource || 'CUSTOMER_SERVICE_MANUAL',
+                    channel: isStored(r.order) ? 'BALANCE' : r.channel, orderSource: r.order.orderSource || 'CUSTOMER_SERVICE_MANUAL',
                     paymentNo: r.order.latestPayment?.paymentNo, clientSn: r.order.latestPayment?.clientSn,
                     providerSn: r.order.latestPayment?.providerSn, transactionId: r.order.latestPayment?.transactionId,
                     dispatcherId: r.order.dispatcherId, dispatcherName: r.order.dispatcher?.name,

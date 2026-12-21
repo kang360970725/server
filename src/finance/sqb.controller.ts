@@ -1,3 +1,5 @@
+import { buildChecklist, checklistSelect } from './sqb-checklist';
+import { isStored, storedFields } from './payment-source';
 import { MemberService } from '../member/member.service';
 import {
   balanceOptions,
@@ -24,6 +26,7 @@ import { manualCombine, reviewIds, verifyMergeOrders } from './sqb-combine';
 import type { SqbFollowUp } from '@prisma/client';
 import {
   delta,
+  crossDayLinks,
   identity,
   openRows,
   proof,
@@ -850,14 +853,7 @@ export class SqbController {
     const [meta, days, locked, sources] = await Promise.all([
       this.db.order.findMany({
         where: { id: { in: ids } },
-        select: {
-          id: true,
-          customerGameId: true,
-          customerOriginalIdentifier: true,
-          customerUserId: true,
-          openedAt: true,
-          projectSnapshot: true,
-        },
+        select: checklistSelect,
       }),
       this.db.sqbStatementLine.groupBy({
         by: ['day'],
@@ -930,7 +926,36 @@ export class SqbController {
           '该日已有日账，暂缺收钱吧明细。请先核实原日账，避免重复入账。';
       }
     }
-    return result;
+    const tasks = buildChecklist(
+      day,
+      rows,
+      meta,
+      result,
+      days.map((d) => d.day),
+    );
+    const steps = tasks.length
+      ? await this.db.sqbFollowUp.findMany({
+          where: { day, action: { in: ['investigate', 'reported'] } },
+          orderBy: { version: 'desc' },
+          select: {
+            caseId: true,
+            version: true,
+            operatorId: true,
+            action: true,
+            note: true,
+          },
+        })
+      : [];
+    return {
+      ...result,
+      checklist: tasks.map((task) => ({
+        ...task,
+        cases: task.cases.map((c) => ({
+          ...c,
+          latest: steps.find((s) => s.caseId === c.caseId),
+        })),
+      })),
+    };
   }
 
   @Post('confirm-group')
@@ -1354,6 +1379,35 @@ export class SqbController {
           stale: true,
         });
     }
+    // Older imported snapshots can predate the payment-source split.
+    const historicIds = [
+      ...new Set(
+        [
+          ...[...items.values()].map((i) => i.row.receipt?.orderId),
+          ...[...history.values()].map(
+            (steps) => (steps[0]?.snapshot as unknown as Row)?.receipt?.orderId,
+          ),
+        ].filter(Boolean),
+      ),
+    ];
+    const historical = historicIds.length
+      ? await this.db.order.findMany({
+          where: { id: { in: historicIds } },
+          select: {
+            id: true,
+            customerUserId: true,
+            customerGameId: true,
+            ...storedFields,
+          },
+        })
+      : [];
+    const stored = new Set(historical.filter(isStored).map((o) => o.id));
+    for (const [key, item] of items)
+      if (stored.has(item.row.receipt?.orderId)) items.delete(key);
+    for (const [key, steps] of history)
+      if (stored.has((steps[0]?.snapshot as unknown as Row)?.receipt?.orderId))
+        history.delete(key);
+    const links = crossDayLinks(items, historical);
     return {
       canCorrect: canCorrect(req?.user),
       archive: [...history].flatMap(([caseId, steps]) => {
@@ -1393,6 +1447,7 @@ export class SqbController {
           row,
           stale,
           warning,
+          links: links.get(caseId),
           evidence,
           steps: steps.map(({ snapshot, ...step }) => step),
         };
@@ -1412,6 +1467,7 @@ export class SqbController {
       note: string;
       action: string;
       reference?: string;
+      claim?: string;
       paidDay?: string;
       key?: string;
     },
@@ -1444,6 +1500,25 @@ export class SqbController {
       bill: Bill | undefined;
     if (last?.action === 'reported' && action === 'investigate')
       throw new ConflictException('补收待核验，请修正补收凭证或继续等待同步');
+    if (body.claim !== undefined) {
+      if (
+        action !== 'investigate' ||
+        !source.bill ||
+        source.bill.cents <= 0 ||
+        source.receipt ||
+        source.decision ||
+        ![
+          '会员充值',
+          '预存款',
+          '历史欠款',
+          '订单收款',
+          '其他收入',
+          '疑似误付',
+        ].includes(body.claim)
+      )
+        throw new BadRequestException('请核实待认领流水和资金用途');
+      reference = '认领待核 · ' + body.claim;
+    }
     if (action === 'reported') {
       paidDay = body.paidDay || '';
       validateDay(paidDay);

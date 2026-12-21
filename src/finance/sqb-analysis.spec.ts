@@ -156,7 +156,9 @@ describe('statement evidence', () => {
     const c = new SqbController(db, {} as any);
     const rows = [order(1, 58800), bill('a', 20000), bill('b', 38800)];
     const result = analyse(day, rows, meta);
-    const check = jest.spyOn(c, 'analysis').mockResolvedValue(result);
+    const check = jest
+      .spyOn(c, 'analysis')
+      .mockResolvedValue({ ...result, checklist: [] });
     const actor = { user: { userId: 5 } },
       input = {
         day,
@@ -170,7 +172,10 @@ describe('statement evidence', () => {
     await expect(
       c.confirmGroup(actor, { ...input, note: '' }),
     ).rejects.toThrow();
-    check.mockResolvedValueOnce(analyse(day, rows.slice(0, 2), meta));
+    check.mockResolvedValueOnce({
+      ...analyse(day, rows.slice(0, 2), meta),
+      checklist: [],
+    });
     await expect(c.confirmGroup(actor, input)).rejects.toThrow();
     expect(db.$transaction).not.toHaveBeenCalled();
     await c.confirmGroup(actor, input);

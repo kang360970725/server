@@ -1,3 +1,4 @@
+import { storedWhere } from './payment-source';
 import { ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -228,7 +229,8 @@ async function load(db: Reader, day: string, id?: number | { in: number[] }) {
   const refunds = await db.orderRefund.findMany({
     where: {
       id,
-      channel: { not: 'SQB_DUPLICATE_VOID' },
+      channel: { notIn: ['SQB_DUPLICATE_VOID', 'BALANCE'] },
+      order: { NOT: storedWhere },
       status: { in: ['SUCCESS', 'MANUAL_REQUIRED'] },
       OR: [{ refundedAt: window }, { refundedAt: null, createdAt: window }],
     },

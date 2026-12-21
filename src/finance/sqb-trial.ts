@@ -1,3 +1,4 @@
+import { storedWhere } from './payment-source';
 import { trialOffsets } from './sqb-offset';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { Bill } from './sqb-import';
@@ -15,6 +16,7 @@ export async function contextOrders(db: PrismaService, day: string) {
   const orders = await db.order.findMany({
     where: {
       openedAt: { gte: startAt, lt: endAt },
+      NOT: storedWhere,
       status: { notIn: ['DRAFT', 'CANCELLED', 'REFUNDED'] },
       OR: [
         { isGifted: true },

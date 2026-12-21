@@ -249,3 +249,58 @@ export function reviewedRows(
   }
   return rows;
 }
+
+// Link unresolved cases by strong identity without exposing a member ID or game ID.
+// A link navigates to another case. It is not evidence of payment or a transfer.
+export function crossDayLinks(
+  items: Map<string, { day: string; row: Row; stale?: boolean }>,
+  orders: {
+    id: number;
+    customerUserId?: number | null;
+    customerGameId?: string | null;
+  }[],
+) {
+  const index = new Map(orders.map((o) => [o.id, o]));
+  const byIdentity = new Map<string, string[]>();
+  const result = new Map<string, { caseId: string; basis: string }[]>();
+  for (const [caseId, { row, stale }] of items) {
+    const o = index.get(row.receipt?.orderId);
+    if (stale || !o) continue;
+    const game = o.customerGameId?.trim();
+    const ids = [
+      o.customerUserId ? 'member:' + o.customerUserId : null,
+      /^\d{5,32}$/.test(game || '') && !/^0+$/.test(game)
+        ? 'game:' + game
+        : null,
+    ].filter(Boolean);
+    const links = new Set<string>();
+    for (const id of ids) {
+      const prior = byIdentity.get(id) || [];
+      for (const peer of prior) {
+        if (links.has(peer) || items.get(peer).day === items.get(caseId).day)
+          continue;
+        const p = index.get(items.get(peer).row.receipt.orderId);
+        if (
+          o.customerUserId &&
+          p.customerUserId &&
+          o.customerUserId !== p.customerUserId
+        )
+          continue;
+        links.add(peer);
+        const basis = id.startsWith('member:')
+          ? '同一会员'
+          : '准确游戏 ID 相同';
+        for (const [from, to] of [
+          [caseId, peer],
+          [peer, caseId],
+        ]) {
+          if (!result.has(from)) result.set(from, []);
+          result.get(from).push({ caseId: to, basis });
+        }
+      }
+      prior.push(caseId);
+      byIdentity.set(id, prior);
+    }
+  }
+  return result;
+}

@@ -128,6 +128,7 @@ describe('unresolved discrepancies', () => {
     const records: any[] = [],
       reviews: any[] = [];
     const db: any = {
+      order: { findMany: async () => [] },
       sqbFollowUp: {
         findFirst: async ({ where }: any) =>
           records
@@ -157,12 +158,10 @@ describe('unresolved discrepancies', () => {
           ? rows(d).map((r) => ({ ...r, status: 'recovered' }))
           : rows(d),
       );
-    jest
-      .spyOn(c as any, 'rawList')
-      .mockResolvedValue({
-        count: 1,
-        rows: [source, { ...candidate, bill: { ...bill, day } }],
-      });
+    jest.spyOn(c as any, 'rawList').mockResolvedValue({
+      count: 1,
+      rows: [source, { ...candidate, bill: { ...bill, day } }],
+    });
     const actor = { user: { userId: 9 } },
       input = {
         day,
