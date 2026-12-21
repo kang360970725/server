@@ -411,6 +411,7 @@ export function analyse(
       (x) =>
         eligible(x) &&
         x.receipt.id !== r.id &&
+        x.receipt.orderId !== r.orderId &&
         x.receipt.cents === r.cents &&
         customer(r) &&
         customer(r) === customer(x.receipt),

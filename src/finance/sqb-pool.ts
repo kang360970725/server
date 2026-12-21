@@ -1,3 +1,4 @@
+import { combinationKind } from './sqb-bundles';
 import { RefundScope, type RefundTrace } from './sqb-returns';
 import { exchangeSources } from './sqb-exchange-source';
 import { BadRequestException, ConflictException } from '@nestjs/common';
@@ -110,7 +111,41 @@ function same(a: Order, b: Order) {
     return a.customerUserId === b.customerUserId ? '会员一致' : undefined;
   return x && x === y ? '准确游戏 ID 一致' : undefined;
 }
+async function rechargeIndex(tx: Db, receiptIds: string[]) {
+  const ids = receiptIds
+    .filter((v) => /^RECHARGE:\d+$/.test(v))
+    .map((v) => Number(v.slice(9)));
+  const found = ids.length
+    ? await tx.memberRechargeOrder.findMany({
+        where: {
+          id: { in: ids },
+          status: 'SUCCESS',
+          channel: 'MANUAL',
+          paidAt: { not: null },
+          refunds: { none: {} },
+        },
+        select: {
+          id: true,
+          rechargeNo: true,
+          payAmount: true,
+          userId: true,
+          paidAt: true,
+          transactionId: true,
+        },
+      })
+    : [];
+  return new Map(
+    found
+      .filter((r) => !r.rechargeNo.startsWith('RC-SQB-'))
+      .map((r) => ['RECHARGE:' + r.id, r]),
+  );
+}
 type Entry = {
+  groupId?: string;
+  groupSize?: number;
+  groupTotal?: number;
+  verifiedPayer?: boolean;
+  recharge?: boolean;
   day: string;
   sourceDay: string;
   lineKey: string;
@@ -221,6 +256,10 @@ async function validateEvents(
       select: { receiptKey: true, amount: true, paidAt: true, orderId: true },
     }),
   ]);
+  const charges = await rechargeIndex(
+    tx,
+    active.map((e) => e.receiptId),
+  );
   const index = new Map(orders.map((o) => [o.id, o]));
   const eligible = new Map<string, Set<number>>();
   for (const day of new Set(
@@ -237,19 +276,25 @@ async function validateEvents(
     const snapshot = receipts.find(
       (r) => r.orderId === e.orderId && key(r.receiptKey) === e.receiptId,
     );
-    const amount =
-      snapshot?.amount ??
-      (e.receiptId === 'ORDER:' + o?.id ? o?.paidAmount : undefined);
-    const at = snapshot?.paidAt ?? o?.paymentTime;
+    const recharge = charges.get(e.receiptId);
+    const amount = e.recharge
+      ? recharge?.payAmount
+      : (snapshot?.amount ??
+        (e.receiptId === 'ORDER:' + o?.id ? o?.paidAmount : undefined));
+    const at = e.recharge
+      ? recharge?.paidAt
+      : (snapshot?.paidAt ?? o?.paymentTime);
     if (
-      (!validTarget(o) &&
-        !(
-          originalMode(o) &&
-          !e.sourceId &&
-          e.due === e.face &&
-          e.cents === e.face
-        )) ||
-      fingerprint(o) !== e.fingerprint ||
+      (e.recharge
+        ? !recharge || hash(recharge) !== e.fingerprint || !e.groupId
+        : (!validTarget(o) &&
+            !(
+              originalMode(o) &&
+              !e.sourceId &&
+              e.due === e.face &&
+              e.cents === e.face
+            )) ||
+          fingerprint(o) !== e.fingerprint) ||
       money(amount) !== e.due ||
       !at ||
       Math.floor(+at / 1000) !==
@@ -272,6 +317,13 @@ async function validateEvents(
     )
       bad.add(e.id);
   }
+  // A changed payment or target invalidates the full group, including the opposite side.
+  for (const e of active)
+    if (e.groupId) {
+      const group = active.filter((x) => x.groupId === e.groupId);
+      if (group.length !== e.groupSize || group.some((x) => bad.has(x.id)))
+        group.forEach((x) => bad.add(x.id));
+    }
   return bad;
 }
 
@@ -606,6 +658,45 @@ export async function poolBook(
       },
     ];
   });
+  const charges = await rechargeIndex(
+    tx,
+    targets.flatMap((r) =>
+      r.receipt?.kind === 'RECHARGE' ? [r.receipt.id] : [],
+    ),
+  );
+  // Only existing paid manual recharges, never balance consumption or new credits.
+  const groupItems = targets.flatMap((r) => {
+    const t = r.receipt;
+    const rc = charges.get(t?.id);
+    if (
+      !rc ||
+      r.status !== 'systemOnly' ||
+      r.bill ||
+      r.decision ||
+      r.poolStale ||
+      pending.has(identity(day, r)) ||
+      t.kind !== 'RECHARGE' ||
+      t.cents <= 0 ||
+      money(rc.payAmount) !== t.cents ||
+      rc.rechargeNo !== t.serial ||
+      t.refs.some((ref) => reservedRefs.has(ref))
+    )
+      return [];
+    return [
+      {
+        id: t.id,
+        orderId: 0,
+        serial: t.serial,
+        kind: t.kind,
+        time: t.time,
+        staff: t.staff,
+        due: t.cents,
+        remaining: t.cents,
+        trial: false,
+        suggested: undefined,
+      },
+    ];
+  });
   const funds = sources.flatMap((r) => {
     const b = r.bill;
     if (!b || b.cents <= 0) return [];
@@ -634,6 +725,19 @@ export async function poolBook(
       r.receipt?.kind === 'RECHARGE' ||
       r.receipt?.kind === 'BALANCE_NOTE' ||
       r.receipt?.kind === 'OTHER_INCOME';
+    const blockedReason =
+      blocked && used < net && !denied && !r.poolStale && !r.refundTrace?.block
+        ? ['ARCHIVED', 'REFUNDED'].includes(
+            index.get(r.receipt?.orderId)?.status,
+          )
+          ? '关联订单已存单或退款，请在存单 / 换单核实原款'
+          : ['RECHARGE', 'BALANCE_NOTE', 'OTHER_INCOME'].includes(
+                r.receipt?.kind,
+              )
+            ? '已关联充值、留存或其他收入，请先核对原记录'
+            : '原记录已有处理或存在冲突，请核对流水归属'
+        : undefined;
+    const warning = cashWarnings(sources, targets, r, live, denied);
     return [
       {
         lineKey: b.key,
@@ -644,7 +748,12 @@ export async function poolBook(
         remaining: blocked ? 0 : Math.max(0, net - used),
         trace: r.refundTrace,
         net,
-        ...cashWarnings(sources, targets, r, live, denied),
+        ...(blockedReason
+          ? notices([
+              { level: 'stop', message: blockedReason },
+              ...warning.notices,
+            ])
+          : warning),
         blocked,
         status: r.status,
         paired: r.receipt?.serial,
@@ -734,6 +843,9 @@ export async function poolBook(
   const staleIds = await validateEvents(tx, live);
   const history = entries.map((e) => ({
     id: e.id,
+    groupId: e.groupId,
+    groupSize: e.groupSize,
+    groupTotal: e.groupTotal,
     day: e.day,
     sourceDay: e.sourceDay,
     ref: e.ref,
@@ -761,12 +873,14 @@ export async function poolBook(
       day,
       sourceDay,
       items,
+      groupItems,
       funds,
       originals,
       history,
       summary: poolSummary(targets),
     },
     index,
+    charges,
     targets,
     sources,
     live,
@@ -777,7 +891,7 @@ type Book = Awaited<ReturnType<typeof poolBook>>;
 export async function poolPlan(tx: Db, read: Read, input: PoolInput) {
   return planPart(await poolBook(tx, read, input.day, input.sourceDay), input);
 }
-function planPart(book: Book, input: PoolInput) {
+function planPart(book: Book, input: PoolInput, group = false) {
   const { day, sourceDay, lineKey, receiptId, sourceId, cents } = input;
   if (
     !Number.isSafeInteger(cents) ||
@@ -789,7 +903,10 @@ function planPart(book: Book, input: PoolInput) {
   )
     throw new BadRequestException('请选择流水、目标收款和正数金额');
   const { data, index, targets, sources, live } = book;
-  const t = data.items.find((i) => i.id === receiptId);
+  const t =
+    data.items.find((i) => i.id === receiptId) ||
+    (group ? data.groupItems.find((i) => i.id === receiptId) : undefined);
+  const charge = group && book.charges.get(receiptId);
   const old =
     sourceId &&
     data.originals.find(
@@ -800,6 +917,12 @@ function planPart(book: Book, input: PoolInput) {
     !t ||
     !f ||
     cents > Math.min(f.remaining, t.remaining) ||
+    (charge &&
+      (old ||
+        day !== sourceDay ||
+        cents !== t.due ||
+        f.used ||
+        ('paired' in f && f.paired))) ||
     (old && !old.eligible.includes(t.id))
   )
     return conflict('流水或订单不可用、金额超限或客户身份不一致');
@@ -810,7 +933,7 @@ function planPart(book: Book, input: PoolInput) {
     peer.some(
       (e) =>
         e.orderId !== order.id &&
-        (!index.has(e.orderId) || !same(order, index.get(e.orderId))),
+        (!order || !index.has(e.orderId) || !same(order, index.get(e.orderId))),
     )
   )
     return conflict('同一流水仅可分给同一客户的订单');
@@ -840,7 +963,8 @@ function planPart(book: Book, input: PoolInput) {
     cents,
     basis,
     ...(source.refundTrace ? { refundState: hash(source.refundTrace) } : {}),
-    fingerprint: fingerprint(order),
+    ...(charge ? { recharge: true } : {}),
+    fingerprint: charge ? hash(charge) : fingerprint(order),
     ...(old
       ? {
           sourceId,
@@ -971,6 +1095,7 @@ export async function postPool(
 }
 
 export type UndoPool = {
+  groupId?: string;
   day: string;
   id: string;
   confirmed: boolean;
@@ -981,6 +1106,24 @@ export async function undoPool(tx: Db, input: UndoPool, operatorId: number) {
   const entries = await journal(tx, [input.day]);
   const e = entries.find((x) => x.id === input.id && !x.voided);
   if (!e) return conflict('核销记录不存在或已撤销');
+  const members = e.groupId
+    ? entries.filter((x) => x.groupId === e.groupId && !x.voided)
+    : [e];
+  if (
+    e.groupId &&
+    (input.groupId !== e.groupId || members.length !== e.groupSize)
+  )
+    return conflict('请确认整组撤销');
+  for (const member of members)
+    await reverseEntry(tx, member, operatorId, note);
+  return { id: e.id, voided: true };
+}
+async function reverseEntry(
+  tx: Db,
+  e: Event,
+  operatorId: number,
+  note: string,
+) {
   const rest = (await journal(tx, [e.day, e.sourceDay])).filter(
     (x) => !x.voided && x.id !== e.id,
   );
@@ -1022,14 +1165,20 @@ export async function undoPool(tx: Db, input: UndoPool, operatorId: number) {
   return { id: e.id, voided: true };
 }
 
-// Preview only. There is deliberately no group confirmation token. Every
-// persisted allocation is still revalidated against the latest ledger.
+// Rebuild all allocations in a serializable transaction before confirming.
+
 export type GroupInput = {
+  token?: string;
+  confirmed?: boolean;
+  note?: string;
+  references?: string[];
+  verifiedPayer?: boolean;
+  noPayout?: boolean;
   day: string;
   sourceDay: string;
   parts: Pick<PoolInput, 'lineKey' | 'sourceId' | 'receiptId' | 'cents'>[];
 };
-export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
+async function groupPlan(tx: Db, read: Read, body: GroupInput) {
   const { day, sourceDay, parts } = body;
   if (
     !Array.isArray(parts) ||
@@ -1039,7 +1188,35 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
   )
     throw new BadRequestException('请选择 2 至 30 条分配明细');
   const book = await poolBook(tx, read, day, sourceDay);
-  const planned = parts.map((p) => planPart(book, { ...p, day, sourceDay }));
+  const planned = parts.map((p) =>
+    planPart(book, { ...p, day, sourceDay }, true),
+  );
+  const special = planned.some((p) => p.entry.recharge);
+  const oneFlow = new Set(planned.map((p) => p.entry.lineKey)).size === 1;
+  const clean =
+    day === sourceDay &&
+    oneFlow &&
+    planned.every(
+      ({ target, source, entry }) =>
+        !entry.sourceId &&
+        entry.cents === entry.due &&
+        !target.decision &&
+        !source.decision &&
+        !target.bill &&
+        target.status === 'systemOnly' &&
+        !source.receipt &&
+        (!source.candidates?.length || source.refundEffect > 0) &&
+        (source.status === 'billOnly' || source.refundEffect > 0),
+    );
+  const pair = planned.map((p) => p.target.receipt);
+  const kind = clean && combinationKind(pair, planned[0].entry.billTime);
+  const delegate =
+    kind &&
+    pair.every((t) => t.kind === 'SUPPLEMENT') &&
+    pair[0].orderId !== pair[1].orderId;
+  if (special && (!kind || !planned.every((p) => p.entry.recharge)))
+    return conflict('仅支持同一笔实收对应的两笔人工充值，请核对会员和凭证');
+  const verifyOwner = !!(special || delegate);
   const pairs = new Set<string>(),
     fields: Notice[] = [];
   const funds = new Map<
@@ -1085,6 +1262,7 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
         ({ entry: x }) =>
           x.lineKey === e.lineKey &&
           x.orderId !== e.orderId &&
+          !delegate &&
           !same(book.index.get(x.orderId), book.index.get(e.orderId)),
       )
     )
@@ -1101,9 +1279,33 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
     if (e.sourceId) inherited += e.cents;
     fields.push(...preview.notices);
   }
+  if (verifyOwner) {
+    if ([...funds.values()].some((f) => f.remaining))
+      return conflict('代付、充值必须整笔核实');
+    const distinct =
+      special &&
+      new Set(pair.map((r) => book.charges.get(r.id).userId)).size > 1;
+    fields.push({
+      level: 'review',
+      message: special
+        ? distinct
+          ? '不同会员充值，请核对代付授权、付款人及两张充值单'
+          : '同一会员的两张充值单，请核实付款人和用途，不会再次充值'
+        : '涉及不同订单，请核实同一付款人为两单支付补款的凭证',
+    });
+  }
   const { before, sourceBefore } = planned[0].preview;
   const after = before + (day === sourceDay ? inherited : total);
-  return {
+  const complete = [...funds.values(), ...items.values()].every(
+    (x) => !x.remaining,
+  );
+  const token = complete
+    ? hash(['group', verifyOwner, planned.map((p) => p.preview.token)])
+    : undefined;
+  const preview = {
+    token,
+    verifyOwner,
+    requiresNoPayout: !!inherited,
     day,
     sourceDay,
     before,
@@ -1122,4 +1324,86 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
       basis: e.basis,
     })),
   };
+  return { preview, planned };
+}
+export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
+  return (await groupPlan(tx, read, body)).preview;
+}
+export async function postGroup(
+  tx: Db,
+  read: Read,
+  body: GroupInput,
+  operatorId: number,
+) {
+  const note = reason(body);
+  const { planned, preview: p } = await groupPlan(tx, read, body);
+  if (
+    !p.token ||
+    body.token !== p.token ||
+    !Array.isArray(body.references) ||
+    body.references.length !== p.funds.length ||
+    p.funds.some((f, i) => f.ref !== body.references[i]) ||
+    (p.verifyOwner && body.verifiedPayer !== true) ||
+    (p.requiresNoPayout && body.noPayout !== true)
+  )
+    return conflict('付款凭证或资金状态有变化，请核实付款人和流水号后重新试算');
+  const groupId = p.token;
+  const reserved = new Map<string, Prisma.SqbReviewCreateManyInput>();
+  const ids = new Set<string>();
+  for (const { entry: e, target, source } of planned) {
+    if (!target.decision) {
+      reviewIds(target.receipt).forEach((x) => ids.add(x));
+      reserved.set('t:' + e.receiptId, {
+        day: e.day,
+        receiptId: e.receiptId,
+        reason: prefix + '收款记录',
+        operatorId,
+      });
+    }
+    if (!source.decision) {
+      reserved.set('f:' + e.lineKey, {
+        day: e.sourceDay,
+        lineKey: e.lineKey,
+        receiptId: e.sourceReceipt || null,
+        reason: e.sourceId ? original + '保留原流水' : prefix + '收钱吧流水',
+        operatorId,
+      });
+    }
+  }
+  if (
+    ids.size &&
+    (await tx.sqbReview.findFirst({ where: { receiptId: { in: [...ids] } } }))
+  )
+    return conflict();
+  if (reserved.size)
+    await tx.sqbReview.createMany({ data: [...reserved.values()] });
+  await tx.sqbFollowUp.createMany({
+    data: planned.map(({ entry: e }, i) => ({
+      caseId: 'pool:' + groupId + ':' + i,
+      day: e.day,
+      paidDay: e.sourceDay,
+      version: 1,
+      action: issued,
+      operatorId,
+      note,
+      reference: e.sourceId ? 'POOL:' + e.sourceId : null,
+      snapshot: {
+        ...e,
+        basis: e.recharge
+          ? '充值合付'
+          : p.verifyOwner
+            ? '多单补收合付'
+            : e.basis,
+        groupId,
+        groupSize: planned.length,
+        groupTotal: p.total,
+        verifiedPayer: p.verifyOwner,
+      },
+    })),
+  });
+  const active = await journal(tx, [body.day, body.sourceDay]);
+  const invalid = await validateEvents(tx, active);
+  if (active.some((e) => e.groupId === groupId && invalid.has(e.id)))
+    return conflict('整组凭证复核未通过，未核销');
+  return { groupId, total: p.total, success: true };
 }

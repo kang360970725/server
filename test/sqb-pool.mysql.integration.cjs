@@ -335,7 +335,7 @@ async function run() {
     const preview = await api.groupPreview(plan);
     assert.equal(preview.total, 21800);
     assert.equal(preview.items[0].remaining, 0);
-    assert.equal(preview.token, undefined);
+    assert.ok(preview.token);
     assert.equal(await db.sqbReview.count(), before);
     assert.equal(await db.sqbFollowUp.count(), beforeJournal);
     await assert.rejects(
@@ -433,6 +433,194 @@ async function run() {
     assert.ok(held.notices.some((n) => n.level === 'stop'));
     assert.equal(held.remaining, 0);
     assert.ok(!(await api.analysis({ day })).checklist.some((t) => t.split));
+  }
+  {
+    const day = '2025-12-27';
+    const at = (s) => new Date(day + 'T' + s + '+08:00');
+    async function hourly(name, n, t1, t2, game) {
+      const x = await order(day, n * 2, name, 'COMPLETED', game);
+      for (const [kind, time] of [
+        ['INITIAL', t1],
+        ['SUPPLEMENT', t2],
+      ])
+        await db.orderReceipt.create({
+          data: {
+            receiptKey: kind + ':' + x.id,
+            kind,
+            autoSerial: x.autoSerial,
+            orderId: x.id,
+            amount: n,
+            paidAt: at(time),
+            channel: 'MANUAL',
+            orderSource: x.orderSource,
+          },
+        });
+      return x;
+    }
+    await hourly('ONE', 78, '19:35:18', '22:26:05', '12345678');
+    await hourly('TWO', 88, '22:23:57', '23:56:09', '12345679');
+    await hourly('THREE', 68, '22:24:07', '23:55:57', '12345680');
+    const timed = async (n, r, t, ...extra) => {
+      const x = await bill(day, n, r, ...extra);
+      return db.sqbStatementLine.update({
+        where: { key: x.key },
+        data: { time: day + ' ' + t },
+      });
+    };
+    await timed(156, 'early', '22:17:50');
+    await timed(156, 'late-second', '23:55:17');
+    await timed(67, 'close', '22:23:36');
+    await timed(509, '777700001111', '00:37:01', '888899990');
+    await timed(-364, '777700001111-128', '13:27:31', '888899990');
+    for (const [n, t] of [
+      [144, '00:44:06'],
+      [1, '00:45:00'],
+    ])
+      await db.memberRechargeOrder.create({
+        data: {
+          userId: user.id,
+          rechargeNo: 'MAN-' + n,
+          amount: n,
+          payAmount: n,
+          status: 'SUCCESS',
+          channel: 'MANUAL',
+          paidAt: at(t),
+        },
+      });
+    const batch = await api.analysis({ day });
+    const groups = batch.checklist.filter((t) => t.split?.targets);
+    assert.equal(
+      groups.length,
+      3,
+      JSON.stringify(batch.checklist.map((t) => t.title)),
+    );
+    assert.equal(
+      groups.reduce((sum, t) => sum + t.split.cents, 0),
+      45700,
+    );
+    assert(
+      !batch.cards.some(
+        (c) =>
+          c.kind === 'duplicate' &&
+          c.orders[0].orderId === c.related[0]?.orderId,
+      ),
+    );
+    const plans = [];
+    for (const { split: s } of groups) {
+      const req = {
+        day,
+        sourceDay: day,
+        parts: s.targets.map((t) => ({
+          receiptId: t.receiptId,
+          cents: t.cents,
+          lineKey: s.flows[0].lineKey,
+        })),
+      };
+      const pp = await api.groupPreview(req);
+      assert(pp.token);
+      assert.equal(pp.total, s.cents);
+      assert.equal(pp.after, pp.before);
+      assert.equal(pp.verifyOwner, s.flows[0].ref !== 'early');
+      const data = {
+        ...req,
+        token: pp.token,
+        references: [s.flows[0].ref],
+        confirmed: true,
+        note: '已核对本人付款凭证与订单或充值单',
+        verifiedPayer: true,
+      };
+      await assert.rejects(
+        api.confirmPoolGroup(actor, { ...data, confirmed: false }),
+      );
+      await assert.rejects(api.confirmPoolGroup(actor, { ...data, note: ' ' }));
+      await assert.rejects(
+        api.confirmPoolGroup(actor, { ...data, token: 'expired' }),
+      );
+      await assert.rejects(
+        api.confirmPoolGroup(actor, { ...data, references: ['other'] }),
+      );
+      if (pp.verifyOwner)
+        await assert.rejects(
+          api.confirmPoolGroup(actor, { ...data, verifiedPayer: false }),
+        );
+      await assert.rejects(
+        api.confirmPoolGroup({ user: { userId: 7, permissions: [] } }, data),
+      );
+      plans.push(data);
+    }
+    assert.equal((await book(day)).history.length, 0);
+    const before = (await book(day)).summary.remaining;
+    // Force a failure between the reservation and journal writes in the disposable DB.
+    const fault = new SqbController(
+      {
+        $transaction: (work, options) =>
+          db.$transaction(
+            (tx) =>
+              work(
+                new Proxy(tx, {
+                  get(target, k) {
+                    if (k !== 'sqbFollowUp') return target[k];
+                    return new Proxy(target[k], {
+                      get(j, name) {
+                        if (name === 'createMany')
+                          return () => {
+                            throw new Error('journal fault');
+                          };
+                        return j[name];
+                      },
+                    });
+                  },
+                }),
+              ),
+            options,
+          ),
+      },
+      finance,
+      undefined,
+      member,
+    );
+    await assert.rejects(
+      fault.confirmPoolGroup(actor, plans[0]),
+      /journal fault/,
+    );
+    assert.equal(await db.sqbReview.count({ where: { day } }), 0);
+    assert.equal((await book(day)).history.length, 0);
+    for (const data of plans) {
+      const fresh = { ...data, token: (await api.groupPreview(data)).token };
+      const done = await api.confirmPoolGroup(actor, fresh);
+      assert(done.success);
+      await assert.rejects(api.confirmPoolGroup(actor, data));
+    }
+    const posted = await book(day);
+    assert.equal(posted.summary.remaining, before);
+    assert.equal(posted.summary.allocated, 45700);
+    assert.equal(posted.history.filter((e) => !e.stale).length, 6);
+    assert.equal(
+      await db.memberRechargeOrder.count({
+        where: { rechargeNo: { startsWith: 'MAN-' } },
+      }),
+      2,
+    );
+    const rechargeEvent = posted.history.find((h) => h.serial === 'MAN-1');
+    await db.memberRechargeOrder.update({
+      where: { rechargeNo: 'MAN-1' },
+      data: { payAmount: 2 },
+    });
+    assert.equal((await book(day)).history.filter((h) => h.stale).length, 2);
+    await assert.rejects(undo(day, rechargeEvent.id));
+    for (const groupId of new Set(posted.history.map((h) => h.groupId))) {
+      const e = posted.history.find((h) => h.groupId === groupId);
+      await api.reversePool(actor, {
+        day,
+        id: e.id,
+        groupId,
+        confirmed: true,
+        note: '整组复查',
+      });
+    }
+    assert.equal((await book(day)).history.filter((h) => !h.voided).length, 0);
+    assert.equal(await db.sqbReview.count({ where: { day } }), 0);
+    await assert.rejects(api.confirmPoolGroup(actor, plans[0]));
   }
   console.log('pool integration passed');
 }

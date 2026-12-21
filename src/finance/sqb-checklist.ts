@@ -1,3 +1,4 @@
+import { suggestBundles } from './sqb-bundles';
 import type { Prisma } from '@prisma/client';
 import type { analyse } from './sqb-analysis';
 import { identity, openRows, delta, type Row } from './sqb-follow';
@@ -60,6 +61,7 @@ const team = (m: Meta) =>
     .sort((a, b) => a - b)
     .join(',');
 type Task = {
+  bundle?: ReturnType<typeof suggestBundles>[number]['seed'];
   title: string;
   priority: number;
   difference: number;
@@ -90,6 +92,7 @@ export function buildChecklist(
   metadata: Meta[],
   analysis: Analysis,
   days: string[],
+  locked = new Set<string>(),
 ) {
   const meta = new Map(metadata.map((o) => [o.id, o]));
   const open = openRows(rows);
@@ -463,7 +466,7 @@ export function buildChecklist(
             yuan(r.receipt.cents) +
             '。金额吻合，付款人待确认。',
         ],
-        '在资金池组合试算，核实付款人及两笔凭证后逐笔核销。',
+        '在资金池组合试算，核实付款人及两笔凭证后整组核销。',
         1,
       );
     }
@@ -499,6 +502,28 @@ export function buildChecklist(
       1,
       c.id,
     );
+  }
+  // Stronger exchange and existing exact evidence always takes precedence.
+  for (const p of suggestBundles(day, [...left], locked, meta)) {
+    if (!p.members.every((r) => left.has(r))) continue;
+    const task = add(
+      p.members,
+      p.title,
+      p.reasons,
+      '核实付款人、每笔用途和完整流水，确认前仍保留全部待办。',
+      1,
+    );
+    task.bundle = p.seed;
+    for (const [i, t] of p.seed.targets.entries()) {
+      const kind =
+        t.kind === 'RECHARGE'
+          ? '充值'
+          : t.kind === 'SUPPLEMENT'
+            ? '补收'
+            : '首款';
+      task.orders[i].channel = kind + ' · ' + task.orders[i].channel;
+      task.cases[i].label = t.serial + ' ' + kind + ' ' + t.time.slice(11);
+    }
   }
   for (const r of orders()) {
     if (!left.has(r)) continue;
@@ -574,6 +599,21 @@ export function buildChecklist(
             ? '请查前一晚的付款。'
             : prior + ' 缺少账单，尚不能排除跨日付款。'),
       );
+    const rounds = order(r)?.dispatches || [];
+    const archived = rounds.find((d) => d.archivedAt);
+    const resumed =
+      archived && rounds.find((d) => d.assignedAt > archived.archivedAt);
+    if (archived)
+      reason.push(
+        local(archived.archivedAt) +
+          ' 存单' +
+          (resumed ? '，' + local(resumed.assignedAt) + ' 续派' : '') +
+          '。请核对原款凭证，不重复计算续派。',
+      );
+    if (early && !days.includes(prior))
+      reason.push(
+        '先补录 ' + prior + ' 的收钱吧原始明细，再排查午夜前后付款。',
+      );
     const related = rows.filter(
       (x) =>
         x !== r &&
@@ -596,13 +636,15 @@ export function buildChecklist(
       [r],
       card?.kind === 'duplicate'
         ? '疑似重复派单'
-        : positive
-          ? '收款待认领'
-          : early
-            ? '查前一晚付款'
-            : initial
-              ? '已记收款，缺付款依据'
-              : '差额待核',
+        : initial && resumed
+          ? '存单续派，核实原款'
+          : positive
+            ? '收款待认领'
+            : early
+              ? '查前一晚付款'
+              : initial
+                ? '已记收款，缺付款依据'
+                : '差额待核',
       reason,
       card?.next ||
         (positive

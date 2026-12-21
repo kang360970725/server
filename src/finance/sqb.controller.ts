@@ -3,6 +3,7 @@ import { RefundScope } from './sqb-returns';
 import {
   poolSummary,
   previewGroup,
+  postGroup,
   type GroupInput,
   checkPoolSource,
   poolBook,
@@ -1025,6 +1026,7 @@ export class SqbController {
       meta,
       result,
       days.map((d) => d.day),
+      locked,
     );
     const steps = tasks.length
       ? await this.db.sqbFollowUp.findMany({
@@ -1057,16 +1059,18 @@ export class SqbController {
             }
           : {}),
       })),
-      checklist: tasks.map((task) => ({
+      checklist: tasks.map(({ bundle, ...task }) => ({
         ...task,
-        split: !task.difference
-          ? splitSeed(
-              day,
-              rows,
-              task.cases.map((c) => c.key),
-              locked,
-            )
-          : undefined,
+        split:
+          bundle ??
+          (!task.difference
+            ? splitSeed(
+                day,
+                rows,
+                task.cases.map((c) => c.key),
+                locked,
+              )
+            : undefined),
         cases: task.cases.map((c) => ({
           ...c,
           latest: steps.find((s) => s.caseId === c.caseId),
@@ -1372,6 +1376,16 @@ export class SqbController {
       throw e;
     }
   }
+  @Post('pool-group-confirm')
+  @Permissions(manage)
+  async confirmPoolGroup(@Req() req: Actor, @Body() body: GroupInput) {
+    requireBalanceAccess(req.user, false);
+    validateDay(body.day);
+    validateDay(body.sourceDay);
+    return this.poolWrite((tx) =>
+      postGroup(tx, this.poolRead(tx), body, req.user.userId),
+    );
+  }
   @Post('pool-confirm')
   @Permissions(manage)
   async confirmPool(@Req() req: Actor, @Body() body: PoolInput) {
@@ -1594,6 +1608,7 @@ export class SqbController {
         history.delete(key);
     const links = crossDayLinks(items, historical);
     return {
+      statementDays: days.map((d) => d.day),
       canCorrect: canCorrect(req?.user),
       archive: [...history].flatMap(([caseId, steps]) => {
         const last = steps[steps.length - 1];

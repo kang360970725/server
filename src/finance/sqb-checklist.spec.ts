@@ -99,7 +99,14 @@ it('12/14 separates missing prior statement, price gap, and exact joint payment'
   order(1, 388, '00:04:00');
   order(2, 88, '00:46:33', 2, '01:02:10');
   order(3, 258, '19:29:51');
-  order(4, 388, '22:12:12');
+  const resumed = order(4, 388, '22:12:12', 4, '22:16:18');
+  Object.assign(resumed.m.dispatches[0], {
+    archivedAt: new Date('2026-12-14T23:39:43+08:00'),
+  });
+  resumed.m.dispatches.push({
+    assignedAt: new Date('2026-12-15T19:09:33+08:00'),
+    participants: [],
+  });
   order(5, 108, '20:51:29');
   order(6, 276, '22:26:39', 5);
   flow(96, '01:00:39');
@@ -110,6 +117,7 @@ it('12/14 separates missing prior statement, price gap, and exact joint payment'
   ]);
   expect(tasks[0].reason.join('')).toContain('2026-12-13');
   expect(tasks[4].title).toContain('合并');
+  expect(tasks[1].reason.join()).toContain('2026-12-15 19:09:33');
 });
 it('12/19 traces the old hourly supplement, refund split, upgrade and unclaimed payment once', async () => {
   const { order, flow, at, rows, check, trial } = replay('2026-12-19');
@@ -172,6 +180,34 @@ it('12/19 traces the old hourly supplement, refund split, upgrade and unclaimed 
     100000, -14400, -4800, 8200, 0, 0, 0,
   ]);
   expect(fromDispatch[1].reason.join()).toContain('同额');
+  const cash = rows.find((r) => r.bill?.time.endsWith('02:49:35'));
+  cash.bill.cents = 1800;
+  cash.refundTrace = {
+    payment: {
+      key: 'p',
+      day: cash.bill.day,
+      ref: 'p',
+      time: cash.bill.time,
+      cents: 10000,
+    },
+    returned: 8200,
+    net: 1800,
+    evidence: '原流水和通道一致',
+    refunds: [
+      {
+        day: '2026-12-20',
+        time: '2026-12-20 10:56:14',
+        key: 'r',
+        ref: 'r',
+        cents: -8200,
+      },
+    ],
+  };
+  const net = check(808);
+  expect(net.filter((t) => t.difference).map((t) => t.difference)).toEqual([
+    100000, -14400, -4800,
+  ]);
+  expect(net.filter((t) => !t.difference)).toHaveLength(4);
 });
 it('keeps a member paying externally separate from captured or reserved money', () => {
   expect(
@@ -421,4 +457,151 @@ it('connects unresolved orders across months without leaking identifiers or mixi
   ]);
   expect(links.has('3')).toBe(false);
   expect(JSON.stringify([...links])).not.toContain('123456789');
+});
+it('12/20 isolates three provisional combinations, without closing a receipt or reusing cash', () => {
+  const day = '2026-12-20';
+  const { order, flow, rows, check } = replay(day);
+  const extra = (row: Row, t: string) => {
+    rows.push({
+      status: 'systemOnly',
+      receipt: {
+        ...row.receipt,
+        time: day + ' ' + t,
+        kind: 'SUPPLEMENT',
+        id: 'SUPPLEMENT:' + row.receipt.orderId,
+      },
+    });
+  };
+  const first = order(1, 78, '19:35:18');
+  extra(first.row, '22:26:05');
+  extra(order(2, 88, '22:23:57').row, '23:56:09');
+  extra(order(3, 68, '22:24:07').row, '23:55:57');
+  const prior = order(4, 214, '00:14:38');
+  prior.m.openedAt = new Date('2026-12-19T17:42:48+08:00');
+  prior.row.receipt.kind = 'SUPPLEMENT';
+  prior.row.receipt.id = 'SUPPLEMENT:4';
+  for (const [id, cents, t] of [
+    [1, 14400, '00:44:06'],
+    [2, 100, '00:45:00'],
+  ] as const)
+    rows.push({
+      status: 'systemOnly',
+      receipt: {
+        id: 'RECHARGE:' + id,
+        serial: 'RC' + id,
+        cents,
+        time: day + ' ' + t,
+        refs: [],
+        kind: 'RECHARGE',
+        channelLabel: '人工线下收款',
+        staff: '',
+      },
+    });
+  flow(156, '23:55:17');
+  flow(156, '22:17:50');
+  flow(67, '22:23:36');
+  flow(145, '00:37:01');
+  rows[rows.length - 1].refundTrace = {
+    payment: { key: 'p', ref: 'p', day, time: day + ' 00:37:01', cents: 50900 },
+    net: 14500,
+    returned: 36400,
+    refunds: [
+      { key: 'r', ref: 'r', day, time: day + ' 13:27:31', cents: -36400 },
+    ],
+    evidence: '原流水和通道一致',
+  };
+  order(5, 178, '01:14:33');
+  flow(20, '01:12:16');
+  flow(158, '01:11:05');
+  order(6, 199, '16:02:37');
+  order(7, 108, '16:00:29', 6);
+  flow(307, '17:12:03');
+  order(8, 199, '14:24:54');
+  order(9, 108, '13:30:56', 8);
+  flow(307, '15:59:57');
+  order(10, 138, '02:12:53');
+  order(11, 552, '02:20:13', 10);
+  flow(690, '02:10:58');
+  order(12, 237, '02:47:17');
+  flow(237, '00:07:54');
+  const tasks = check(-303);
+  const combined = tasks.filter((t) => !!t.bundle);
+  expect(combined.reduce((sum, t) => sum + t.bundle.cents, 0)).toBe(45700);
+  expect(
+    combined
+      .map((t) => [
+        t.bundle.time.slice(11),
+        t.bundle.targets.map((v) => v.cents),
+      ])
+      .sort(),
+  ).toEqual([
+    ['00:37:01', [14400, 100]],
+    ['22:17:50', [7800, 7800]],
+    ['23:55:17', [6800, 8800]],
+  ]);
+  expect(
+    tasks
+      .filter((t) => t.difference)
+      .map((t) => t.difference)
+      .sort((a, b) => a - b),
+  ).toEqual([-21400, -8800, -100]);
+  expect(tasks.filter((t) => !t.difference)).toHaveLength(8);
+  expect(tasks.some((t) => t.title.includes('重复派单'))).toBe(false);
+});
+it('12/16 and 17 recognizes a full hourly bill plus another order only with a matching identity', () => {
+  for (const mixed of [false, true]) {
+    const { order, flow, rows, check } = replay(
+      mixed ? '2026-12-16' : '2026-12-17',
+    );
+    const x = order(1, mixed ? 128 : 168, mixed ? '12:07:24' : '12:12:15');
+    rows.push({
+      status: 'systemOnly',
+      receipt: {
+        ...x.row.receipt,
+        id: 'SUPPLEMENT:1',
+        kind: 'SUPPLEMENT',
+        time: mixed ? '2026-12-16 14:52:08' : '2026-12-17 17:35:22',
+        cents: mixed ? 19200 : 33600,
+      },
+    });
+    if (mixed) order(2, 108, '11:36:40', 1);
+    flow(mixed ? 428 : 504, mixed ? '14:58:33' : '17:34:50');
+    const tasks = check(0);
+    expect(tasks[0].bundle.targets).toHaveLength(mixed ? 3 : 2);
+    if (mixed) {
+      x.m.customerGameId = '00000';
+      expect(check(0).some((t) => t.bundle)).toBe(false);
+    }
+  }
+});
+it('withholds contested, reported and blocked combinations', () => {
+  const { order, rows, flow } = replay('2026-12-20');
+  const x = order(1, 78, '19:35:18');
+  rows.push({
+    status: 'systemOnly',
+    receipt: {
+      ...x.row.receipt,
+      id: 'SUPPLEMENT:1',
+      kind: 'SUPPLEMENT',
+      time: '2026-12-20 22:26:05',
+    },
+  });
+  flow(156, '22:17:50');
+  const detect = () =>
+    buildChecklist(
+      '2026-12-20',
+      rows,
+      [],
+      { cards: [], plan: [] } as any,
+      [],
+    ).filter((t) => t.bundle);
+  expect(detect()).toHaveLength(1);
+  x.row.mergeLocked = true;
+  expect(detect()).toHaveLength(0);
+  x.row.mergeLocked = false;
+  rows[2].poolStale = true;
+  expect(detect()).toHaveLength(0);
+  rows[2].poolStale = false;
+  flow(156, '22:17:54');
+  expect(detect()).toHaveLength(0);
 });
