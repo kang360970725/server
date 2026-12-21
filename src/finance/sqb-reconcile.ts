@@ -15,7 +15,7 @@ export async function reconcileSaved(
   );
   const reserved = new Set(offsets.map((p) => p.receipt.id));
   const open = remaining.map((row) => {
-    if (!row.candidates || !reserved.size) return row;
+    if (row.refundTrace || !row.candidates || !reserved.size) return row;
     const candidates = row.candidates.filter((c) => !reserved.has(c.id));
     return {
       ...row,
@@ -48,7 +48,8 @@ export async function previousUnpaid(
   const positive = rows.filter(
     (r) =>
       !r.decision &&
-      (r.bill?.cents || 0) > (r.receipt?.cents || 0) &&
+      !r.refundTrace?.block &&
+      (r.bill?.cents || 0) - (r.refundEffect || 0) > (r.receipt?.cents || 0) &&
       r.bill &&
       !pairedBills.has(r.bill.key),
   );
@@ -79,7 +80,9 @@ export async function previousUnpaid(
     )
     .map((o) => {
       const hits = positive.filter(
-        (r) => r.bill!.cents - (r.receipt?.cents || 0) === o.cents,
+        (r) =>
+          r.bill!.cents - (r.refundEffect || 0) - (r.receipt?.cents || 0) ===
+          o.cents,
       );
       return {
         ...o,

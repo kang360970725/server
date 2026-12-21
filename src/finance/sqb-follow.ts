@@ -8,6 +8,7 @@ export type Row = ReturnType<typeof matchBills>[number];
 export const delta = (row: Row) =>
   (row.bill?.cents || 0) -
   (row.receipt?.cents || 0) -
+  (row.refundEffect || 0) -
   (row.bill ? 1 : -1) * (row.poolUsed || 0);
 export const identity = (day: string, r: Row) =>
   day +

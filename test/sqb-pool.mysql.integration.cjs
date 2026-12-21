@@ -79,7 +79,7 @@ async function run() {
       },
     });
   };
-  const bill = (day, amount, ref) =>
+  const bill = (day, amount, ref, ...extra) =>
     db.sqbStatementLine.create({
       data: {
         day,
@@ -88,7 +88,7 @@ async function run() {
           .digest('hex'),
         cents: amount * 100,
         time: day + ' 10:01:00',
-        refs: [ref],
+        refs: [ref, ...extra],
         operatorId: user.id,
       },
     });
@@ -262,6 +262,129 @@ async function run() {
     !filtered.originals.some((r) => [held.id, history.id].includes(r.sourceId)),
   );
   assert(!filtered.funds.find((f) => f.ref === 'history').remaining);
+  {
+    const day = '2025-12-21',
+      nextDay = '2025-12-22';
+    const ref = '100000000000001',
+      channel = '9999999901';
+    const partial = await bill(day, 100, ref, channel);
+    const separate = await bill(day, 200, 'separate');
+    const dest = await order(day, 218, 'SPLIT');
+    const oldPlan = await sign(link(day, partial, dest, 1800), partial);
+    await bill(nextDay, -82, ref + '-123456', channel);
+    const left = await book(day);
+    assert.equal(left.summary.raw, 8200);
+    assert.equal(left.summary.remaining, 0);
+    assert.equal(left.summary.stale, 0);
+    assert.equal(left.funds.find((f) => f.ref === ref).remaining, 1800);
+    assert.equal((await book(nextDay)).summary.remaining, 0);
+    assert.equal((await book(nextDay)).summary.raw, -8200);
+    assert.equal((await api.list({ day })).remainingDifference, 0);
+    const details = await api.analysis({ day });
+    assert.equal(details.positive, 21800);
+    assert.ok(
+      details.checklist.some(
+        (t) =>
+          t.title.includes('部分退款后分笔') &&
+          t.difference === 0 &&
+          t.events.some((e) => e.time.startsWith(nextDay)),
+      ),
+    );
+    assert.ok(
+      details.cards
+        .filter((c) => c.bills.some((b) => b.key === partial.key))
+        .every((c) => !c.confirmable),
+    );
+    await assert.rejects(
+      api.review(actor, {
+        day,
+        lineKey: partial.key,
+        receiptId: 'ORDER:' + dest.id,
+        reference: ref,
+        reason: '旧入口',
+      }),
+    );
+    const parts = [
+      link(day, partial, dest, 1800),
+      link(day, separate, dest, 20000),
+    ];
+    const plan = { day, sourceDay: day, parts };
+    const before = await db.sqbReview.count();
+    const beforeJournal = await db.sqbFollowUp.count();
+    const preview = await api.groupPreview(plan);
+    assert.equal(preview.total, 21800);
+    assert.equal(preview.items[0].remaining, 0);
+    assert.equal(preview.token, undefined);
+    assert.equal(await db.sqbReview.count(), before);
+    assert.equal(await db.sqbFollowUp.count(), beforeJournal);
+    await assert.rejects(
+      api.groupPreview({ ...plan, parts: [parts[0], parts[0]] }),
+    );
+    await assert.rejects(api.previewPool({ ...parts[0], cents: 1801 }));
+    await assert.rejects(api.confirmPool(actor, oldPlan));
+    const first = await api.confirmPool(actor, await sign(parts[0], partial));
+    const second = await api.confirmPool(actor, await sign(parts[1], separate));
+    assert.equal((await book(day)).summary.clear, true);
+    await bill(nextDay, -1, ref + '-123457', channel);
+    assert.ok((await book(day)).summary.stale > 0);
+    assert.equal(
+      (await book(day)).funds.find((f) => f.ref === ref).remaining,
+      0,
+    );
+    await undo(day, first.id);
+    await undo(day, second.id);
+    assert.equal(
+      (await book(day)).funds.find((f) => f.ref === ref).remaining,
+      1700,
+    );
+    for (const [amount, returned] of [
+      [940, 250],
+      [509, 364],
+    ]) {
+      const root = '20000000000' + amount,
+        alias = '800000000' + amount;
+      await bill(nextDay, amount, root, alias);
+      await bill(nextDay, -returned, root + '-123456', alias);
+      const updated = await book(nextDay);
+      assert.equal(
+        updated.funds.find((f) => f.ref === root).remaining,
+        (amount - returned) * 100,
+      );
+      assert.equal(updated.summary.refundEffect, -8300);
+    }
+  }
+  {
+    const day = '2025-12-24';
+    const src = await bill(day, 100, 'group');
+    const a = await order(day, 80, 'SAME-1'),
+      b = await order(day, 70, 'SAME-2'),
+      different = await order(day, 70, 'DIFFERENT', 'COMPLETED', '12121212');
+    const trial = (v, who) =>
+      api.groupPreview({
+        day,
+        sourceDay: day,
+        parts: [link(day, src, a, 6000), link(day, src, who, v)],
+      });
+    await assert.rejects(trial(4100, b));
+    await assert.rejects(trial(4000, different));
+    const shared = await trial(4000, b);
+    assert.equal(shared.funds[0].remaining, 0);
+    assert.equal(shared.items.length, 2);
+    assert.equal(shared.before, shared.after);
+    const extra = await bill(day, 100, 'same-face');
+    assert.ok(
+      (await book(day)).funds
+        .find((f) => f.lineKey === extra.key)
+        .warnings.some((w) => w.includes('同额可用流水')),
+    );
+    await assert.rejects(
+      api.groupPreview({
+        day,
+        sourceDay: day,
+        parts: [link(day, src, a, 6000), link(day, extra, a, 2100)],
+      }),
+    );
+  }
   console.log('pool integration passed');
 }
 run().finally(() => db.$disconnect());

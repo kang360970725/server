@@ -149,6 +149,33 @@ export function buildChecklist(
     members.forEach((r) => left.delete(r));
     const references = new Set<number>();
     const addRow = (r: Row, role: string) => {
+      const t = r.refundTrace;
+      if (t && r.bill?.cents > 0) {
+        if (t.block) task.reason.push(t.block);
+        else {
+          role += ' · 退款后待分配';
+          task.reason.push(
+            '收钱吧原收 ' +
+              yuan(t.payment.cents) +
+              '，累计退 ' +
+              yuan(t.returned) +
+              '，净收 ' +
+              yuan(t.net) +
+              '。' +
+              t.evidence +
+              '。',
+          );
+          task.events.push({
+            time: t.payment.time,
+            label: '收钱吧原收 ' + yuan(t.payment.cents),
+          });
+          for (const f of t.refunds)
+            task.events.push({
+              time: f.time,
+              label: '收钱吧退款 ' + yuan(-f.cents) + ' · ' + f.ref,
+            });
+        }
+      }
       if (
         r.bill &&
         !task.flows.some(
@@ -263,10 +290,11 @@ export function buildChecklist(
     if (alternatives.some((c) => c.conflict))
       reason.push('另有候选争用同一记录，请排除同额错配。');
     for (const b of task.flows)
-      task.events.push({
-        time: b.time,
-        label: '收钱吧 ' + yuan(b.cents) + ' · ' + b.ref + ' · ' + b.role,
-      });
+      if (!b.role.includes('退款后待分配'))
+        task.events.push({
+          time: b.time,
+          label: '收钱吧 ' + yuan(b.cents) + ' · ' + b.ref + ' · ' + b.role,
+        });
     task.events.sort((a, b) => a.time.localeCompare(b.time));
     tasks.push(task);
     return task;
@@ -405,6 +433,40 @@ export function buildChecklist(
       card?.id,
       [...related, ...competing],
     );
+  }
+  for (const r of orders()) {
+    const near = bills().filter(
+      (b) => gap(r, b) <= 15 * 60000 && b.bill.cents < r.receipt.cents,
+    );
+    if (!near.some((b) => b.refundTrace)) continue;
+    const pairs = near.flatMap((x, i) =>
+      near
+        .slice(i + 1)
+        .filter(
+          (y) =>
+            (x.refundTrace || y.refundTrace) &&
+            x.bill.cents + y.bill.cents === r.receipt.cents,
+        )
+        .map((y) => [x, y]),
+    );
+    if (pairs.length === 1) {
+      const [a, b] = pairs[0];
+      add(
+        [r, a, b],
+        '部分退款后分笔付款吻合',
+        [
+          '两笔收款均在派单或确认收款前后 15 分钟内，退款后 ' +
+            yuan(a.bill.cents) +
+            ' + ' +
+            yuan(b.bill.cents) +
+            ' = ' +
+            yuan(r.receipt.cents) +
+            '。金额吻合，付款人待确认。',
+        ],
+        '在资金池组合试算，核实付款人及两笔凭证后逐笔核销。',
+        1,
+      );
+    }
   }
   // Prefer exact bundles with a shared identity before proximity alone.
   for (const id of analysis.plan) {

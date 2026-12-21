@@ -138,6 +138,8 @@ export async function balanceOptions(
   const source = rows.find((r) => r.bill && identity(day, r) === caseId);
   const bill = source?.bill;
   if (!bill?.refs[0] || bill.cents <= 0 || bill.day !== day) return;
+  if (source.refundTrace)
+    throw new ConflictException('原款有关联退款，请按资金池净额复核');
   const last = await db.sqbFollowUp.findFirst({
     where: { caseId },
     orderBy: { version: 'desc' },

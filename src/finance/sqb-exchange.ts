@@ -137,6 +137,11 @@ export function exchangeLeads(
         )
           continue;
         let block = source.block;
+        if (
+          original?.refundTrace ||
+          (bill && rows.some((r) => r.bill?.key === bill.key && r.refundTrace))
+        )
+          block = '原款或补差涉及收钱吧退款，不能按原金额抵用。';
         if (!block && hasReversal(source, paid, bill))
           block = '已有与原款或补差关联的退款流水，不能抵用。';
         let historyDay: string | undefined;

@@ -1,5 +1,8 @@
+import { RefundScope } from './sqb-returns';
 import {
   poolSummary,
+  previewGroup,
+  type GroupInput,
   checkPoolSource,
   poolBook,
   applyPool,
@@ -81,6 +84,24 @@ import { createHash } from 'node:crypto';
 type Actor = { user: Reviewer };
 const manage = 'finance:expense:manage',
   view = 'finance:dashboard:view';
+// Only the analytical projection uses residual amounts, never mutate statement faces.
+function analysisRow(r: Row): Row {
+  if (r.status !== 'changed' || (!r.poolUsed && !r.refundEffect)) return r;
+  const used = r.poolUsed || 0;
+  return {
+    ...r,
+    poolUsed: undefined,
+    refundEffect: undefined,
+    status:
+      r.refundEffect > 0 && !r.poolStale && !r.decision ? 'billOnly' : r.status,
+    candidates: r.refundEffect ? undefined : r.candidates,
+    bill: r.bill && {
+      ...r.bill,
+      cents: r.bill.cents - used - (r.refundEffect || 0),
+    },
+    receipt: r.receipt && { ...r.receipt, cents: r.receipt.cents - used },
+  };
+}
 function validateDay(day: string) {
   if (typeof day !== 'string' || !day || day > shanghaiReceiptDay(new Date()))
     throw new BadRequestException('日期无效');
@@ -636,6 +657,7 @@ export class SqbController {
   private async exchangeDay(
     day: string,
     transaction?: Prisma.TransactionClient,
+    scope = this.refundScope(transaction),
   ) {
     const db = transaction ?? this.db;
     const [lines, reviews, receipts] = await Promise.all([
@@ -644,16 +666,21 @@ export class SqbController {
         orderBy: { time: 'desc' },
       }),
       db.sqbReview.findMany({ where: { day } }),
-      this.receipts(day, transaction),
+      scope.receiptsFor(day),
     ]);
     if (!lines.length) return [];
-    return reconcileSaved(
-      db,
-      matchBills(day, lines as unknown as Bill[], receipts, reviews),
-    );
+    const rows = matchBills(day, lines as unknown as Bill[], receipts, reviews);
+    return reconcileSaved(db, await scope.project(rows));
   }
 
-  private async rawList(day: string, transaction?: Prisma.TransactionClient) {
+  private refundScope(tx?: Prisma.TransactionClient) {
+    return new RefundScope(tx ?? this.db, (d) => this.receipts(d, tx));
+  }
+  private async rawList(
+    day: string,
+    transaction?: Prisma.TransactionClient,
+    scope = this.refundScope(transaction),
+  ) {
     validateDay(day);
     const db = transaction ?? this.db;
     const [lines, decisions, receipts] = await Promise.all([
@@ -662,7 +689,7 @@ export class SqbController {
         orderBy: { time: 'desc' },
       }),
       db.sqbReview.findMany({ where: { day } }),
-      this.receipts(day, transaction),
+      scope.receiptsFor(day),
     ]);
     const verified = decisions.length
       ? await db.sqbFollowUp.findMany({
@@ -732,7 +759,7 @@ export class SqbController {
       exchanges.flatMap((x) => [x.day, x.paymentDay, x.priorRefundDay]),
     )) {
       if (d && d !== day)
-        linked.push(...(await this.exchangeDay(d, transaction)));
+        linked.push(...(await this.exchangeDay(d, transaction, scope)));
     }
     if (exchanges.length) {
       const targets = await db.order.findMany({
@@ -777,6 +804,7 @@ export class SqbController {
           corrections,
           linked,
         ),
+        scope,
       ),
     };
   }
@@ -846,8 +874,9 @@ export class SqbController {
   private async checked(
     day: string,
     transaction?: Prisma.TransactionClient,
+    scope = this.refundScope(transaction),
   ): Promise<Row[]> {
-    const data = await this.rawList(day, transaction);
+    const data = await this.rawList(day, transaction, scope);
     return data.count ? reconcileSaved(transaction ?? this.db, data.rows) : [];
   }
 
@@ -870,20 +899,9 @@ export class SqbController {
   @Permissions(view, manage)
   async analysis(@Body() { day }: { day: string }) {
     const range = validateDay(day);
-    const saved = await this.checked(day);
-    const rows = saved.map((r) =>
-      r.poolUsed && r.status === 'changed'
-        ? {
-            ...r,
-            poolUsed: undefined,
-            bill: r.bill && { ...r.bill, cents: r.bill.cents - r.poolUsed },
-            receipt: r.receipt && {
-              ...r.receipt,
-              cents: r.receipt.cents - r.poolUsed,
-            },
-          }
-        : r,
-    );
+    const scope = this.refundScope();
+    const saved = await this.checked(day, undefined, scope);
+    const rows = saved.map(analysisRow);
     if (!rows.length) throw new ConflictException('请先保存该日账单');
     const ids = [
       ...new Set(rows.map((r) => r.receipt?.orderId).filter(Boolean)),
@@ -910,7 +928,9 @@ export class SqbController {
     const adjacent: Row[] = [];
     const byDay = new Map<string, Row[]>();
     for (const d of days) {
-      const other = await this.checked(d.day);
+      const other = (await this.checked(d.day, undefined, scope)).map(
+        analysisRow,
+      );
       byDay.set(d.day, other);
       adjacent.push(...other);
     }
@@ -930,7 +950,8 @@ export class SqbController {
       leads.flatMap((s) => [s.paymentDay, s.refund.time.slice(0, 10)]),
     )) {
       if (!d || d >= day) continue;
-      const prior = byDay.get(d) ?? (await this.exchangeDay(d));
+      const prior =
+        byDay.get(d) ?? (await this.exchangeDay(d, undefined, scope));
       history.push(...prior);
       for (const id of await this.mergeLocks(d, prior)) locked.add(id);
     }
@@ -962,6 +983,39 @@ export class SqbController {
         card.exchange.missingStatement = false;
         card.next = card.exchange.block =
           '该日已有日账，暂缺收钱吧明细。请先核实原日账，避免重复入账。';
+      }
+    }
+    const netBills = new Map(
+      [...rows, ...adjacent]
+        .filter((r) => r.refundTrace)
+        .map((r) => [r.bill.key, r.refundTrace]),
+    );
+    for (const card of result.cards) {
+      const traces = [...card.bills, ...card.relatedBills]
+        .map((b) => netBills.get(b.key))
+        .filter(Boolean);
+      if (!traces.length) continue;
+      const blocked = traces.find((t) => t.block);
+      card.reason +=
+        ' ' +
+        traces
+          .map(
+            (t) =>
+              t.block ||
+              '原收 ¥' +
+                (t.payment.cents / 100).toFixed(2) +
+                '，已退 ¥' +
+                (t.returned / 100).toFixed(2) +
+                '，净收 ¥' +
+                (t.net / 100).toFixed(2) +
+                '。',
+          )
+          .join(' ');
+      if (card.bills.some((b) => netBills.has(b.key))) {
+        card.confirmable = false;
+        card.next = blocked
+          ? '请先核对原流水、退款凭证和系统退款记录。'
+          : '含部分退款，请核实付款人后按剩余净额在资金池试算。';
       }
     }
     const tasks = buildChecklist(
@@ -1113,6 +1167,7 @@ export class SqbController {
               .find((r) => r.receipt?.id === exchange.refund.id);
             if (
               !original ||
+              original.refundTrace ||
               original.bill?.key !== exchange.payment.key ||
               original.bill.refs[0] !== exchange.payment.refs[0] ||
               original.bill.cents !== exchange.payment.cents ||
@@ -1128,6 +1183,7 @@ export class SqbController {
               ) ||
               (card.bills.length &&
                 (!supplement ||
+                  supplement.refundTrace ||
                   supplement.bill.refs[0] !== card.bills[0].refs[0] ||
                   supplement.bill.cents !== card.bills[0].cents ||
                   supplement.decision ||
@@ -1251,14 +1307,23 @@ export class SqbController {
     return { success: true };
   }
 
-  private readonly poolRead = (day: string, tx: Prisma.TransactionClient) =>
-    this.checked(day, tx);
+  private poolRead(tx?: Prisma.TransactionClient) {
+    const scope = this.refundScope(tx);
+    return (day: string) => this.checked(day, tx, scope);
+  }
+  @Post('pool-group-preview')
+  @Permissions(view, manage)
+  async groupPreview(@Body() body: GroupInput) {
+    validateDay(body.day);
+    validateDay(body.sourceDay);
+    return previewGroup(this.db, this.poolRead(), body);
+  }
   @Post('pool')
   @Permissions(view, manage)
   async pool(@Body() body: Pick<PoolInput, 'day' | 'sourceDay'>) {
     validateDay(body.day);
     validateDay(body.sourceDay);
-    return (await poolBook(this.db, this.poolRead, body.day, body.sourceDay))
+    return (await poolBook(this.db, this.poolRead(), body.day, body.sourceDay))
       .data;
   }
   @Post('pool-preview')
@@ -1266,7 +1331,7 @@ export class SqbController {
   async previewPool(@Body() body: PoolInput) {
     validateDay(body.day);
     validateDay(body.sourceDay);
-    return (await poolPlan(this.db, this.poolRead, body)).preview;
+    return (await poolPlan(this.db, this.poolRead(), body)).preview;
   }
   private async poolWrite<T>(
     work: (tx: Prisma.TransactionClient) => Promise<T>,
@@ -1289,7 +1354,7 @@ export class SqbController {
     validateDay(body.day);
     validateDay(body.sourceDay);
     return this.poolWrite((tx) =>
-      postPool(tx, this.poolRead, body, req.user.userId),
+      postPool(tx, this.poolRead(tx), body, req.user.userId),
     );
   }
   @Post('pool-undo')
@@ -1396,7 +1461,12 @@ export class SqbController {
     const snapshots = new Map<string, Row[]>(),
       cloud = new Map<string, Evidence>();
     const history = new Map<string, SqbFollowUp[]>();
+    const scope = this.refundScope();
     const recalc = new Set([body.day, ...reviews.map((r) => r.day)]);
+    for (const t of (await scope.index()).values()) {
+      recalc.add(t.payment.day);
+      for (const f of t.refunds) recalc.add(f.day);
+    }
     for (const e of events) {
       if (['bundle', 'pool_apply', 'pool_undo'].includes(e.action)) continue;
       if (e.action === 'sync' || e.action === 'upload') {
@@ -1420,7 +1490,9 @@ export class SqbController {
       const snapshot = snapshots.get(day);
       byDay.set(
         day,
-        snapshot && !recalc.has(day) ? snapshot : await this.checked(day),
+        snapshot && !recalc.has(day)
+          ? snapshot
+          : await this.checked(day, undefined, scope),
       );
     }
     const items = new Map<string, { day: string; row: Row; stale?: boolean }>();
@@ -1576,7 +1648,13 @@ export class SqbController {
     const source = openRows(await this.checked(day)).find(
       (r) => identity(day, r) === caseId,
     );
-    if (!source || source.poolUsed || source.poolStale)
+    if (
+      !source ||
+      source.poolUsed ||
+      source.poolStale ||
+      (source.refundTrace &&
+        (action !== 'investigate' || body.claim !== undefined))
+    )
       throw new ConflictException('原记录已变化，请刷新');
     const last = await this.db.sqbFollowUp.findFirst({
       where: { caseId },
@@ -1758,7 +1836,11 @@ export class SqbController {
     const bill =
       lineKey &&
       rows.find(
-        (r) => r.bill?.key === lineKey && !r.decision && r.status !== 'matched',
+        (r) =>
+          r.bill?.key === lineKey &&
+          !r.decision &&
+          !r.refundTrace &&
+          r.status !== 'matched',
       );
     const system =
       receiptId &&

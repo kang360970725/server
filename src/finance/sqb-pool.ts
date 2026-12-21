@@ -1,3 +1,4 @@
+import { RefundScope, type RefundTrace } from './sqb-returns';
 import { exchangeSources } from './sqb-exchange-source';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
@@ -127,6 +128,7 @@ type Entry = {
   sourceReceipt?: string;
   sourceState?: string;
   basis: string;
+  refundState?: string;
   fingerprint: string;
 };
 const fingerprint = (o: Order) =>
@@ -198,14 +200,18 @@ export async function checkPoolSource(tx: Db, orderId: number) {
 
 // Each application has a version-1 journal entry. A reversal appends version 2.
 // The existing review uniqueness constraints reserve each face exactly once.
-async function validateEvents(tx: Db, events: Event[]) {
+async function validateEvents(
+  tx: Db,
+  events: Event[],
+  scope = new RefundScope(tx),
+) {
   const active = events.filter((e) => !e.voided);
   const bad = new Set<string>();
   if (!active.length) return bad;
   const ids = [
     ...new Set(active.flatMap((e) => [e.orderId, e.sourceId].filter(Boolean))),
   ];
-  const [orders, lines, receipts, refunds] = await Promise.all([
+  const [orders, lines, receipts] = await Promise.all([
     tx.order.findMany({ where: { id: { in: ids } }, select: selection }),
     tx.sqbStatementLine.findMany({
       where: { key: { in: active.map((e) => e.lineKey) } },
@@ -214,15 +220,7 @@ async function validateEvents(tx: Db, events: Event[]) {
       where: { orderId: { in: ids } },
       select: { receiptKey: true, amount: true, paidAt: true, orderId: true },
     }),
-    tx.sqbStatementLine.findMany({
-      where: {
-        day: { gte: active.map((e) => e.sourceDay).sort()[0] },
-        cents: { lt: 0 },
-      },
-      select: { refs: true },
-    }),
   ]);
-  const negative = new Set(refunds.flatMap((l) => l.refs as string[]));
   const index = new Map(orders.map((o) => [o.id, o]));
   const eligible = new Map<string, Set<number>>();
   for (const day of new Set(
@@ -234,6 +232,8 @@ async function validateEvents(tx: Db, events: Event[]) {
     const o = index.get(e.orderId),
       from = index.get(e.sourceId);
     const line = lines.find((l) => l.key === e.lineKey);
+    const trace = await scope.resolve(e.lineKey);
+
     const snapshot = receipts.find(
       (r) => r.orderId === e.orderId && key(r.receiptKey) === e.receiptId,
     );
@@ -259,7 +259,9 @@ async function validateEvents(tx: Db, events: Event[]) {
       line.time !== e.billTime ||
       line.cents !== e.face ||
       line.refs[0] !== e.ref ||
-      (line.refs as string[]).some((r) => negative.has(r)) ||
+      !!trace?.block ||
+      (trace ? hash(trace) : undefined) !== e.refundState ||
+      (trace && (e.sourceId || e.cents > trace.net)) ||
       (e.sourceId &&
         (!originalMode(from) ||
           (originalMode(from) === '换单' &&
@@ -273,10 +275,16 @@ async function validateEvents(tx: Db, events: Event[]) {
   return bad;
 }
 
-export async function applyPool(tx: Db, day: string, rows: Row[]) {
+export async function applyPool(
+  tx: Db,
+  day: string,
+  rows: Row[],
+  scope = new RefundScope(tx),
+) {
+  await scope.project(rows);
   if (!rows.some((r) => r.decision?.reason.startsWith('资金池'))) return rows;
   const entries = (await journal(tx, [day])).filter((e) => !e.voided);
-  const invalid = await validateEvents(tx, entries);
+  const invalid = await validateEvents(tx, entries, scope);
   for (const r of rows) {
     if (!r.decision?.reason.startsWith('资金池')) continue;
     const old = r.decision.reason.startsWith(original);
@@ -294,7 +302,7 @@ export async function applyPool(tx: Db, day: string, rows: Row[]) {
       !current.length ||
       !valid.length ||
       (old && r.poolStale) ||
-      used > (r.bill?.cents || r.receipt?.cents || 0) ||
+      used > (r.bill?.cents || r.receipt?.cents || 0) - (r.refundEffect || 0) ||
       (old && r.receipt?.cents !== r.bill?.cents)
     ) {
       r.status = 'changed';
@@ -320,6 +328,9 @@ export function poolSummary(rows: Row[]) {
     string,
     { label: string; count: number; cents: number }
   >();
+  const refunds: RefundTrace[] = [];
+  let refundEffect = 0,
+    refundWarnings = 0;
   let cash = 0,
     system = 0,
     more = 0,
@@ -339,6 +350,13 @@ export function poolSummary(rows: Row[]) {
       s = r.receipt?.cents || 0;
     cash += b;
     system += s;
+    if (r.refundTrace) {
+      if (!refunds.some((t) => t.payment.key === r.refundTrace.payment.key)) {
+        refunds.push(r.refundTrace);
+        if (r.refundTrace.block) refundWarnings++;
+      }
+      refundEffect += r.refundEffect || 0;
+    }
     if (r.status === 'offset') {
       trial += b;
       trialCount++;
@@ -352,9 +370,10 @@ export function poolSummary(rows: Row[]) {
     if (
       r.poolStale ||
       r.exchangeStale ||
-      (r.status === 'changed' && !r.poolUsed)
+      (r.status === 'changed' && !r.poolUsed && !r.refundTrace)
     )
       stale++;
+    if (r.refundEffect && !delta(r) && !r.poolUsed && !r.poolStale) continue;
     if (r.poolUsed) {
       inherited += r.poolInherited || 0;
       cross += b ? r.poolUsed : -r.poolUsed;
@@ -368,23 +387,27 @@ export function poolSummary(rows: Row[]) {
     }
     const d = delta(r);
     if (d) {
-      const label = r.poolStale
-        ? '核销需复核'
-        : r.poolUsed
-          ? '部分核销余款'
-          : b && s
-            ? '金额不符'
-            : b > 0
-              ? '未认领收款'
-              : b < 0
-                ? '未关联退款'
-                : s < 0
-                  ? '系统退款待核实'
-                  : r.receipt?.kind === 'SUPPLEMENT'
-                    ? '补收待核实'
-                    : r.receipt?.kind === 'RECHARGE'
-                      ? '充值待核实'
-                      : '订单收款待核实';
+      const label = r.refundTrace?.block
+        ? '退款关联待核实'
+        : r.refundEffect
+          ? '部分退款后待分配'
+          : r.poolStale
+            ? '核销需复核'
+            : r.poolUsed
+              ? '部分核销余款'
+              : b && s
+                ? '金额不符'
+                : b > 0
+                  ? '未认领收款'
+                  : b < 0
+                    ? '未关联退款'
+                    : s < 0
+                      ? '系统退款待核实'
+                      : r.receipt?.kind === 'SUPPLEMENT'
+                        ? '补收待核实'
+                        : r.receipt?.kind === 'RECHARGE'
+                          ? '充值待核实'
+                          : '订单收款待核实';
       const id = label + Math.sign(d);
       const part = breakdown.get(id) || { label, count: 0, cents: 0 };
       part.count++;
@@ -404,7 +427,10 @@ export function poolSummary(rows: Row[]) {
     ),
     inherited,
     poolEffect: cross,
-    explained: legacy + cross,
+    refunds,
+    refundEffect,
+    refundWarnings,
+    explained: legacy + cross + refundEffect,
     remaining: more - less,
     more,
     less,
@@ -415,18 +441,67 @@ export function poolSummary(rows: Row[]) {
     contested,
     contestedCount,
     stale,
-    clear: !stale && !unresolved && !trialCount && !contestedCount,
+    clear:
+      !refundWarnings &&
+      !stale &&
+      !unresolved &&
+      !trialCount &&
+      !contestedCount,
   };
 }
 
 const free = (r: Row) =>
   !r.poolStale &&
+  !r.refundTrace?.block &&
   (r.poolUsed > 0 ||
+    (r.refundEffect > 0 && !r.decision && r.refundTrace.net > 0) ||
     (!r.decision &&
       ['billOnly', 'systemOnly', 'candidate', 'offset', 'ambiguous'].includes(
         r.status,
       ) &&
       r.evidence !== 'reference'));
+function cashWarnings(sources: Row[], targets: Row[], r: Row, live: Event[]) {
+  const b = r.bill;
+  if (!b) return [];
+  const warnings = new Set<string>();
+  if (r.refundTrace?.block) warnings.add(r.refundTrace.block);
+  if (r.poolStale) warnings.add('退款或订单变化，原核销需复核');
+  if (r.status === 'ambiguous')
+    warnings.add('多笔同额争用，请逐笔核实付款凭证');
+  if (r.receipt) warnings.add('已有配对 ' + r.receipt.serial);
+  const rows = [...new Set([...sources, ...targets])];
+  const available = b.cents - (r.refundEffect || 0) - (r.poolUsed || 0);
+  const competing = sources.filter(
+    (x) =>
+      x !== r &&
+      x.bill?.cents > 0 &&
+      free(x) &&
+      x.bill.cents - (x.refundEffect || 0) - (x.poolUsed || 0) === available,
+  );
+  if (available > 0 && free(r) && competing.length)
+    warnings.add(
+      '另有同额可用流水，尾号 ' +
+        competing.map((x) => x.bill.refs[0].slice(-6)).join('、') +
+        '，请核对付款人',
+    );
+  const candidates = new Set(
+    rows
+      .filter(
+        (x) =>
+          x.receipt &&
+          ['offset', 'ambiguous', 'systemOnly'].includes(x.status) &&
+          x.receipt.cents === available,
+      )
+      .map((x) => x.receipt.serial),
+  );
+  for (const c of r.candidates || []) candidates.add(c.serial);
+  if (candidates.size > 1)
+    warnings.add('同额候选 ' + [...candidates].join('、') + '，不可重复分配');
+  for (const e of live)
+    if (e.lineKey === b.key)
+      warnings.add('已分配 ' + e.serial + ' ¥' + (e.cents / 100).toFixed(2));
+  return [...warnings];
+}
 export async function poolBook(
   tx: Db,
   read: Read,
@@ -510,15 +585,16 @@ export async function poolBook(
       !b.refs[0] ||
       b.refs.some(
         (ref) =>
-          revoked.has(ref) ||
+          (revoked.has(ref) && !r.refundEffect) ||
           reports.some((p) => p.paidDay === sourceDay && p.reference === ref),
       );
+    const net = b.cents - (r.refundEffect || 0);
     const used =
       r.poolUsed ||
       (free(r)
         ? 0
         : ['matched', 'reviewed', 'grouped', 'recovered'].includes(r.status)
-          ? b.cents
+          ? net
           : 0);
     const blocked =
       denied ||
@@ -537,7 +613,15 @@ export async function poolBook(
         time: b.time,
         face: b.cents,
         used,
-        remaining: blocked ? 0 : b.cents - used,
+        remaining: blocked ? 0 : Math.max(0, net - used),
+        trace: r.refundTrace,
+        net,
+        warnings: [
+          ...cashWarnings(sources, targets, r, live),
+          ...(denied && !r.refundTrace?.block
+            ? ['流水存在退款、补收登记或凭证不完整，暂不可分配']
+            : []),
+        ],
         blocked,
         status: r.status,
         paired: r.receipt?.serial,
@@ -552,6 +636,7 @@ export async function poolBook(
     const mode = originalMode(o);
     if (
       !mode ||
+      r.refundTrace ||
       (mode === '换单' && !validRefunds.has(o.id)) ||
       t.kind !== 'INITIAL' ||
       t.cents !== money(o.paidAmount) ||
@@ -601,6 +686,7 @@ export async function poolBook(
       )
     )
       return [];
+    if (sources.some((x) => x.bill?.key === b.key && x.refundTrace)) return [];
     const eligible = items
       .filter((i) => i.orderId !== o.id && same(o, index.get(i.orderId)))
       .map((i) => i.id);
@@ -616,6 +702,7 @@ export async function poolBook(
         serial: o.autoSerial,
         receiptId: t.id,
         mode,
+        warnings: cashWarnings(sources, targets, r, live),
         eligible,
         status: r.status,
       },
@@ -639,7 +726,12 @@ export async function poolBook(
     at: e.at,
     note: e.note,
     voided: e.voided,
-    stale: staleIds.has(e.id),
+    stale:
+      staleIds.has(e.id) ||
+      sources.some((r) => r.bill?.key === e.lineKey && r.poolStale) ||
+      targets.some(
+        (r) => r.receipt && key(r.receipt.id) === e.receiptId && r.poolStale,
+      ),
   }));
   return {
     data: {
@@ -658,7 +750,11 @@ export async function poolBook(
   };
 }
 
+type Book = Awaited<ReturnType<typeof poolBook>>;
 export async function poolPlan(tx: Db, read: Read, input: PoolInput) {
+  return planPart(await poolBook(tx, read, input.day, input.sourceDay), input);
+}
+function planPart(book: Book, input: PoolInput) {
   const { day, sourceDay, lineKey, receiptId, sourceId, cents } = input;
   if (
     !Number.isSafeInteger(cents) ||
@@ -669,12 +765,7 @@ export async function poolPlan(tx: Db, read: Read, input: PoolInput) {
       (!Number.isSafeInteger(sourceId) || sourceId <= 0))
   )
     throw new BadRequestException('请选择流水、目标收款和正数金额');
-  const { data, index, targets, sources, live } = await poolBook(
-    tx,
-    read,
-    day,
-    sourceDay,
-  );
+  const { data, index, targets, sources, live } = book;
   const t = data.items.find((i) => i.id === receiptId);
   const old =
     sourceId &&
@@ -725,6 +816,7 @@ export async function poolPlan(tx: Db, read: Read, input: PoolInput) {
     targetTime: t.time,
     cents,
     basis,
+    ...(source.refundTrace ? { refundState: hash(source.refundTrace) } : {}),
     fingerprint: fingerprint(order),
     ...(old
       ? {
@@ -751,6 +843,14 @@ export async function poolPlan(tx: Db, read: Read, input: PoolInput) {
     sourceAfter,
     sourceLeft: f.remaining - cents,
     targetLeft: t.remaining - cents,
+    warnings: [
+      ...new Set([
+        ...f.warnings,
+        ...(t.suggested && t.suggested !== lineKey
+          ? ['目标订单已试配另一笔收款，核实后才可改配']
+          : []),
+      ]),
+    ],
     basis,
     serial: t.serial,
     cents,
@@ -761,6 +861,7 @@ export async function poolPlan(tx: Db, read: Read, input: PoolInput) {
       f.remaining,
       t.remaining,
       stamp,
+      f.warnings,
       source.status,
       source.receipt?.id,
       target.status,
@@ -882,4 +983,106 @@ export async function undoPool(tx: Db, input: UndoPool, operatorId: number) {
       },
     });
   return { id: e.id, voided: true };
+}
+
+// Preview only. There is deliberately no group confirmation token. Every
+// persisted allocation is still revalidated against the latest ledger.
+export type GroupInput = {
+  day: string;
+  sourceDay: string;
+  parts: Pick<PoolInput, 'lineKey' | 'sourceId' | 'receiptId' | 'cents'>[];
+};
+export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
+  const { day, sourceDay, parts } = body;
+  if (
+    !Array.isArray(parts) ||
+    parts.length < 2 ||
+    parts.length > 30 ||
+    parts.some((p) => !p || typeof p !== 'object')
+  )
+    throw new BadRequestException('请选择 2 至 30 条分配明细');
+  const book = await poolBook(tx, read, day, sourceDay);
+  const planned = parts.map((p) => planPart(book, { ...p, day, sourceDay }));
+  const pairs = new Set<string>(),
+    warnings = new Set<string>();
+  const funds = new Map<
+    string,
+    {
+      ref: string;
+      remaining: number;
+      used: number;
+      sourceId?: number;
+      serial?: string;
+    }
+  >();
+  const items = new Map<
+    string,
+    { serial: string; receiptId: string; remaining: number; used: number }
+  >();
+  let total = 0,
+    inherited = 0;
+  for (const { preview, entry: e } of planned) {
+    const id = JSON.stringify([e.lineKey, e.receiptId]);
+    if (pairs.has(id)) return conflict('同一流水与订单收款重复，请合并为一行');
+    pairs.add(id);
+    const f = funds.get(e.lineKey) || {
+      ref: e.ref,
+      remaining: preview.sourceLeft + e.cents,
+      used: 0,
+      sourceId: e.sourceId,
+      serial: e.sourceSerial,
+    };
+    const t = items.get(e.receiptId) || {
+      serial: e.serial,
+      receiptId: e.receiptId,
+      remaining: preview.targetLeft + e.cents,
+      used: 0,
+    };
+    if (
+      f.sourceId !== e.sourceId ||
+      planned.some(({ entry: x }) => x.sourceId === e.orderId)
+    )
+      return conflict('同一原款不可同时参与收款分配与换单抵用');
+    if (
+      planned.some(
+        ({ entry: x }) =>
+          x.lineKey === e.lineKey &&
+          x.orderId !== e.orderId &&
+          !same(book.index.get(x.orderId), book.index.get(e.orderId)),
+      )
+    )
+      return conflict('同一流水的目标客户不一致，请拆开核实');
+    f.remaining -= e.cents;
+    t.remaining -= e.cents;
+    if (f.remaining < 0 || t.remaining < 0)
+      return conflict('累计分配超出可用净收款或订单待核销金额');
+    f.used += e.cents;
+    t.used += e.cents;
+    items.set(e.receiptId, t);
+    funds.set(e.lineKey, f);
+    total += e.cents;
+    if (e.sourceId) inherited += e.cents;
+    for (const w of preview.warnings) warnings.add(w);
+  }
+  const { before, sourceBefore } = planned[0].preview;
+  const after = before + (day === sourceDay ? inherited : total);
+  return {
+    day,
+    sourceDay,
+    before,
+    after,
+    sourceBefore,
+    sourceAfter: day === sourceDay ? after : sourceBefore - (total - inherited),
+    total,
+    inherited,
+    items: [...items.values()],
+    funds: [...funds.values()],
+    warnings: [...warnings],
+    allocations: planned.map(({ entry: e }) => ({
+      ref: e.ref,
+      serial: e.serial,
+      cents: e.cents,
+      basis: e.basis,
+    })),
+  };
 }

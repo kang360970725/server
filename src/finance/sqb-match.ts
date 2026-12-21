@@ -33,6 +33,8 @@ export function matchBills(
     receipt?: Receipt;
     decision?: Decision;
     poolInherited?: number;
+    refundTrace?: import('./sqb-returns').RefundTrace;
+    refundEffect?: number;
     poolUsed?: number;
     poolStale?: boolean;
     mergeLocked?: boolean;
