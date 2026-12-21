@@ -52,6 +52,39 @@ describe('scheduled statements', () => {
     return { c, db };
   }
   const actor = { user: { userId: 7 } };
+  it('fetches only missing ranges and always recomputes a read-only month even with import enabled', async () => {
+    const { c, db } = setup();
+    process.env.SQB_SYNC_MODE = 'import';
+    db.sqbStatementLine.findMany.mockResolvedValue([
+      {
+        key: 'saved',
+        time: '2026-12-19 12:00:00',
+        day: '2026-12-19',
+        refs: ['999'],
+        fee: 0,
+        cents: 500,
+      },
+    ]);
+    const input = { month: '2026-12' };
+    const a = await c.monthPreview(input);
+    expect(a).toMatchObject({
+      mode: 'preview',
+      covered: 2,
+      net: 1734,
+      fetched: 1,
+    });
+    expect(worker.getStatement).toHaveBeenCalledWith('2026-12-01..2026-12-18');
+    const b = await c.monthPreview(input);
+    expect(b.fetched).toBe(0);
+    expect(worker.getStatement).toHaveBeenCalledTimes(1);
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(db.sqbStatementLine.createMany).not.toHaveBeenCalled();
+    await expect(
+      c.monthPreview({ ...input, confirm: true } as any),
+    ).rejects.toThrow('入账');
+    jest.advanceTimersByTime(15 * 60000);
+    expect((await c.monthPreview(input)).fetched).toBe(1);
+  });
   it('binds a historical upload to its merchant, day and reviewer before manual confirmation', async () => {
     const { db, c } = setup();
     const historyDay = '2026-10-22';
@@ -322,7 +355,7 @@ describe('scheduled statements', () => {
       syncBlocked: false,
     });
     expect(await c.list({ day: '2026-12-12' })).toMatchObject({
-      syncBlocked: true,
+      syncBlocked: false,
     });
     expect(worker.getStatement).not.toHaveBeenCalled();
   });

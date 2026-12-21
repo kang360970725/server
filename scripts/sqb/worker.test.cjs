@@ -34,3 +34,48 @@ test('worker requires a fresh signature, refuses replay and only requests freshl
   assert.equal((await post(headers)).status, 409);
   assert.equal(calls, 1);
 });
+
+test('signed historical range and individual day work beyond seven days, never cross months', async (t) => {
+  const key = randomBytes(32).toString('hex');
+  const calls = [];
+  const server = worker(key, async (...args) => {
+    calls.push(args);
+    return Buffer.from('ok');
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  t.after(() => server.close());
+  async function send(value, signed = value) {
+    const nonce = randomBytes(16).toString('hex'),
+      ts = String(Date.now());
+    return (
+      await fetch('http://127.0.0.1:' + server.address().port + '/statement', {
+        method: 'POST',
+        headers: {
+          'x-sqb-ts': ts,
+          'x-sqb-nonce': nonce,
+          'x-sqb-day': value,
+          'x-sqb-signature': createHmac('sha256', key)
+            .update([signed, ts, nonce].join('\n'))
+            .digest('hex'),
+        },
+      })
+    ).status;
+  }
+  assert.equal(await send('2024-02-01..2024-02-29'), 200);
+  assert.equal(await send('2024-01-01'), 200);
+  assert.equal(
+    await send('2024-02-01..2024-02-28', '2024-02-01..2024-02-29'),
+    401,
+  );
+  for (const invalid of [
+    '2024-02-01..2024-03-01',
+    '2025-02-29',
+    '2024-01-04..2024-01-01',
+    '2999-01-01',
+  ])
+    assert.equal(await send(invalid), 400);
+  assert.deepEqual(calls, [
+    ['2024-02-01', false, true, true, '2024-02-29'],
+    ['2024-01-01', false, true, true],
+  ]);
+});

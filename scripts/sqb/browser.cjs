@@ -122,7 +122,44 @@ function failureCode(e) {
   return 'ERROR';
 }
 
-async function download(day, login, verify = false, fresh = false) {
+// The merchant calendar uses read-only inputs. Jump to the required month
+// instead of assuming a previous-month click will always find the target.
+async function pickDate(page, date) {
+  const target = page.locator('td[title="' + date + '"]:visible');
+  if (!(await target.count())) {
+    const year = page.locator('.ant-picker-year-btn:visible');
+    const current = Number((await year.innerText()).match(/\d{4}/)?.[0]);
+    const diff = current - Number(date.slice(0, 4));
+    check(Number.isInteger(diff) && Math.abs(diff) <= 100, '未找到对应日期');
+    await page.locator('.ant-picker-month-btn:visible').click();
+    for (let i = 0; i < Math.abs(diff); i++) {
+      const direction = diff > 0 ? 'prev' : 'next';
+      await page
+        .locator('.ant-picker-header-super-' + direction + '-btn:visible')
+        .click();
+      await year
+        .filter({ hasText: String(current - Math.sign(diff) * (i + 1)) })
+        .waitFor();
+    }
+    await page.locator('td[title="' + date.slice(0, 7) + '"]:visible').click();
+  }
+  await target.waitFor();
+  check(
+    (await target.count()) === 1 &&
+      !(await target.getAttribute('class'))?.includes('disabled'),
+    '未找到对应日期',
+  );
+  await target.click();
+  const ok = page.getByText(/^确\s*定$/).filter({ visible: true });
+  if ((await ok.count()) === 1) await ok.click();
+}
+async function download(
+  day,
+  login,
+  verify = false,
+  fresh = false,
+  endDay = day,
+) {
   const { chromium } = require('playwright');
   const profile = path.join(
     os.homedir(),
@@ -170,7 +207,9 @@ async function download(day, login, verify = false, fresh = false) {
     const stamp = day.replaceAll('-', '');
     const row = page
       .getByRole('row')
-      .filter({ hasText: '流水明细' + stamp + '_' + stamp })
+      .filter({
+        hasText: '流水明细' + stamp + '_' + endDay.replaceAll('-', ''),
+      })
       .filter({ hasText: '流水下载' });
     const list = button('任务列表');
     step('BASELINE');
@@ -206,10 +245,11 @@ async function download(day, login, verify = false, fresh = false) {
       await close();
       step('CUSTOM_RANGE');
       await page.getByText('自定义', { exact: true }).first().click();
-      for (const [label, time] of [
-        ['开始日期', '00:00'],
-        ['结束日期', '23:59'],
-      ]) {
+      const bounds = [
+        ['开始日期', day, '00:00'],
+        ['结束日期', endDay, '23:59'],
+      ];
+      for (const [label, date, time] of bounds) {
         step(label === '开始日期' ? 'START_DATE' : 'END_DATE');
         const input = page.getByPlaceholder(label, { exact: true });
         await input.click();
@@ -224,31 +264,20 @@ async function download(day, login, verify = false, fresh = false) {
         if (!(await input.isEditable()))
           await editor.waitFor({ timeout: 1500 }).catch(() => {});
         if (!(await input.isEditable()) && !(await editor.isVisible())) {
-          const target = page.locator('[title="' + day + '"]:visible');
-          if (!(await target.count())) {
-            const prev = page.locator('.ant-picker-header-prev-btn:visible');
-            if ((await prev.count()) === 1) await prev.click();
-          }
-          if ((await target.count()) !== 1) throw Error('未找到对应日期');
-          await target.first().click();
-          const ok = page.getByText(/^确\s*定$/).filter({ visible: true });
-          if ((await ok.count()) === 1) await ok.click();
+          await pickDate(page, date);
           continue;
         }
         const field = (await editor.isVisible()) ? editor : input;
-        await field.fill(day + ' ' + time);
+        await field.fill(date + ' ' + time);
         await field.press('Enter');
       }
       const verifyDates = async () => {
-        for (const [label, time] of [
-          ['开始日期', '00:00'],
-          ['结束日期', '23:59'],
-        ])
+        for (const [label, date, time] of bounds)
           check(
             (await page
               .getByPlaceholder(label, { exact: true })
               .inputValue()) ===
-              day + ' ' + time,
+              date + ' ' + time,
             '时间范围未生效，停止导出',
           );
       };
@@ -335,6 +364,7 @@ async function download(day, login, verify = false, fresh = false) {
   }
 }
 module.exports = {
+  pickDate,
   freshApplication,
   download,
   limit,

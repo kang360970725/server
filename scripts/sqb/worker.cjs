@@ -24,7 +24,7 @@ function worker(secret, collect = download) {
     } = req.headers;
     const now = Date.now();
     if (
-      !/^\d{4}-\d\d-\d\d$/.test(day) ||
+      !/^\d{4}-\d\d-\d\d(?:\.\.\d{4}-\d\d-\d\d)?$/.test(day) ||
       !/^\d{13}$/.test(ts) ||
       Math.abs(now - Number(ts)) > 120000 ||
       !/^\w{32}$/.test(nonce) ||
@@ -39,17 +39,29 @@ function worker(secret, collect = download) {
     for (const [k, expiry] of seen) if (expiry < now) seen.delete(k);
     if (seen.has(nonce) || busy) return end(409);
     seen.set(nonce, now + 240000);
-    const start = Date.parse(day + 'T00:00:00+08:00');
+    // Both endpoints of a range are covered by the existing signature.
+    const [start, endDay = start] = day.split('..');
+    const valid = (d) => {
+      const at = Date.parse(d + 'T00:00:00+08:00');
+      return (
+        Number.isFinite(at) &&
+        new Date(at + 28800000).toISOString().slice(0, 10) === d &&
+        now >= at + 39 * 3600000
+      );
+    };
     if (
-      !Number.isFinite(start) ||
-      new Date(start + 28800000).toISOString().slice(0, 10) !== day ||
-      now < start + 39 * 3600000 ||
-      now - start > 8 * 86400000
+      !valid(start) ||
+      !valid(endDay) ||
+      start > endDay ||
+      start.slice(0, 7) !== endDay.slice(0, 7)
     )
       return end(400);
     busy = true;
     try {
-      const data = await collect(day, false, true, true);
+      const data =
+        start === endDay
+          ? await collect(start, false, true, true)
+          : await collect(start, false, true, true, endDay);
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': data.length,

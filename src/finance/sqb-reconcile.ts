@@ -9,10 +9,10 @@ export async function reconcileSaved(
   db: Pick<PrismaService, 'orderDispatch'>,
   rows: Rows,
 ) {
-  const { offsets, remaining } = trialOffsets(
-    rows,
-    await firstDispatches(db, rows),
-  );
+  return pairRows(rows, await firstDispatches(db, rows));
+}
+export function pairRows(rows: Rows, dispatches: Map<number, string>) {
+  const { offsets, remaining } = trialOffsets(rows, dispatches);
   const reserved = new Set(offsets.map((p) => p.receipt.id));
   const open = remaining.map((row) => {
     if (row.refundTrace || !row.candidates || !reserved.size) return row;

@@ -1,3 +1,9 @@
+import {
+  monthDays,
+  missingRanges,
+  readMonthFile,
+  monthTrial,
+} from './sqb-month';
 import { splitSeed } from './sqb-split';
 import { RefundScope } from './sqb-returns';
 import {
@@ -57,6 +63,7 @@ import { contextOrders, explainTrial } from './sqb-trial';
 import { Cron, Interval, Timeout } from '@nestjs/schedule';
 import { Logger } from '@nestjs/common';
 import {
+  dailyCatchupDays,
   syncMode,
   syncCron,
   syncSchedule,
@@ -114,8 +121,6 @@ class AlreadySaved extends ConflictException {}
 function outsideSyncWindow(day: string) {
   const age = Date.now() - validateDay(day).startAt.getTime();
   if (age < 39 * 3600000) return '交易日次日北京时间 15:00 起可抓取';
-  if (age >= 8 * 86400000)
-    return '仅可抓取最近七个已结束交易日，更早的账单请导入文件';
 }
 function total(lines: { cents: number; fee: number | null }[]) {
   return lines.reduce(
@@ -196,7 +201,8 @@ export class SqbController {
       if (failed) Logger.warn(day + ' ' + message, 'SQB');
       else Logger.log(day + ' ' + message, 'SQB');
     };
-    for (let offset = slot.offset; offset <= 7; offset++) {
+    // Do not expand the production auto-write horizon when enabling historical previews.
+    for (let offset = slot.offset; offset <= dailyCatchupDays(); offset++) {
       const day = shanghaiReceiptDay(new Date(+now - offset * 86400000));
       if (day < first) break;
       try {
@@ -227,6 +233,92 @@ export class SqbController {
         );
         if (status !== 409 && status !== 400) break;
       }
+    }
+  }
+
+  // Cache validated, read-only ranges independently from day confirmations.
+  private readonly historyFiles = new Map<
+    string,
+    { lines: Bill[]; expires: number; timer: NodeJS.Timeout }
+  >();
+
+  @Post('month-preview')
+  @Permissions(manage)
+  async monthPreview(@Body() body: { month: string }) {
+    if (!body || Object.keys(body).some((k) => k !== 'month'))
+      throw new BadRequestException('历史试算仅接受月份，不可提交入账参数');
+    const days = monthDays(body.month);
+    if (this.syncing) throw new ConflictException('采集任务进行中，请稍后再试');
+    this.syncing = true;
+    try {
+      const store = process.env.SQB_STORE_NO?.trim();
+      const savedLines = await this.db.sqbStatementLine.findMany({
+        where: { day: { in: days } },
+        select: {
+          key: true,
+          day: true,
+          time: true,
+          cents: true,
+          fee: true,
+          refs: true,
+        },
+        orderBy: [{ time: 'desc' }, { key: 'asc' }],
+      });
+      const saved = new Set(savedLines.map((l) => l.day));
+      const lines: Bill[] = savedLines.map((l) => ({
+        ...l,
+        refs: l.refs as string[],
+      }));
+      const ranges = missingRanges(days, saved);
+      let fetched = 0;
+      for (const dates of ranges) {
+        if (syncMode() === 'off')
+          throw new BadRequestException('采集未启用，无法补查缺失日期');
+        const range =
+          dates.length === 1
+            ? dates[0]
+            : dates[0] + '..' + dates[dates.length - 1];
+        const key = JSON.stringify([process.env.SQB_WORKER_URL, store, range]);
+        const cached = this.historyFiles.get(key);
+        if (cached && cached.expires > Date.now()) {
+          lines.push(...cached.lines);
+          continue;
+        }
+        if (cached) clearTimeout(cached.timer);
+        const checked = readMonthFile(await getStatement(range), dates, store);
+        const ttl = 15 * 60000;
+        if (this.historyFiles.size >= 16) {
+          const oldest = this.historyFiles.keys().next().value;
+          clearTimeout(this.historyFiles.get(oldest).timer);
+          this.historyFiles.delete(oldest);
+        }
+        const timer = setTimeout(() => this.historyFiles.delete(key), ttl);
+        timer.unref?.();
+        this.historyFiles.set(key, {
+          lines: checked,
+          expires: Date.now() + ttl,
+          timer,
+        });
+        lines.push(...checked);
+        fetched++;
+      }
+      const receipts = await this.receiptPeriod(days[0], days[days.length - 1]);
+      const ids = [
+        ...new Set(receipts.flatMap((r) => (r.orderId ? [r.orderId] : []))),
+      ];
+      const meta = ids.length
+        ? await this.db.order.findMany({
+            where: { id: { in: ids } },
+            select: checklistSelect,
+          })
+        : [];
+      return {
+        ...monthTrial(days, lines, receipts, meta, saved),
+        month: body.month,
+        fetched,
+      };
+    } finally {
+      this.syncing = false;
     }
   }
 
@@ -620,6 +712,7 @@ export class SqbController {
       syncBlocked: !!syncBlockedReason,
       syncBlockedReason,
       syncSchedule: syncSchedule(),
+      dailyCatchupDays: dailyCatchupDays(),
       syncHint: syncHint(),
       syncAttempt: this.lastAttempt,
     };
@@ -816,11 +909,20 @@ export class SqbController {
     transaction?: Prisma.TransactionClient,
   ): Promise<Receipt[]> {
     const range = validateDay(day);
+    return this.receiptPeriod(
+      shanghaiReceiptDay(new Date(+range.startAt - 86400000)),
+      shanghaiReceiptDay(range.endAt),
+      transaction,
+    );
+  }
+
+  private async receiptPeriod(
+    startDate: string,
+    endDate: string,
+    transaction?: Prisma.TransactionClient,
+  ): Promise<Receipt[]> {
     const source = await this.finance.dashboardReconciliation(
-      {
-        startDate: shanghaiReceiptDay(new Date(+range.startAt - 86400000)),
-        endDate: shanghaiReceiptDay(range.endAt),
-      },
+      { startDate, endDate },
       transaction,
     );
     return source.data.rows

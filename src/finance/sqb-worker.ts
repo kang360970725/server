@@ -12,6 +12,11 @@ export function syncMode() {
     ? mode
     : 'off';
 }
+// This setting applies only to scheduled jobs. Historical month previews are never scheduled writes.
+export function dailyCatchupDays() {
+  const value = Number(process.env.SQB_DAILY_CATCHUP_DAYS);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 31 ? value : 7;
+}
 const syncHours = [15, 18, 22];
 const syncMinute = 15;
 export const syncCron = `0 ${syncMinute} ${syncHours.join(',')} * * *`;

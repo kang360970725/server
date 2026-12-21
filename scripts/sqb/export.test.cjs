@@ -105,3 +105,39 @@ test('a new task can appear in the same second or across midnight', () => {
       stamp,
     );
 });
+
+test('read-only calendar chooses the correct historical year, month and day', async () => {
+  const { pickDate } = require('./browser.cjs');
+  let year = 2026,
+    picked = '',
+    month = '';
+  const page = {
+    locator(selector) {
+      return {
+        count: async () => (month === '2024-03' ? 1 : 0),
+        innerText: async () => year + '年',
+        getAttribute: async () => 'enabled',
+        filter({ hasText }) {
+          assert.equal(hasText, String(year));
+          return this;
+        },
+        waitFor: async () => {},
+        click: async () => {
+          if (selector.includes('super-prev')) year--;
+          else if (selector.includes('month-btn')) month = 'picker';
+          else if (selector.includes('2024-03-05')) {
+            assert.equal(month, '2024-03');
+            picked = '2024-03-05';
+          } else if (selector.includes('2024-03')) {
+            assert.equal(month, 'picker');
+            assert.equal(year, 2024);
+            month = '2024-03';
+          } else assert.fail(selector);
+        },
+      };
+    },
+    getByText: () => ({ filter: () => ({ count: async () => 0 }) }),
+  };
+  await pickDate(page, '2024-03-05');
+  assert.equal(picked, '2024-03-05');
+});
