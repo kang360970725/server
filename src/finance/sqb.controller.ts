@@ -1,3 +1,4 @@
+import { splitSeed } from './sqb-split';
 import { RefundScope } from './sqb-returns';
 import {
   poolSummary,
@@ -1040,8 +1041,32 @@ export class SqbController {
       : [];
     return {
       ...result,
+      cards: result.cards.map((card) => ({
+        ...card,
+        ...(card.kind === 'split' && !card.difference
+          ? {
+              split: splitSeed(
+                day,
+                rows,
+                [
+                  ...card.orders.map((r) => r.id),
+                  ...card.bills.map((b) => b.key),
+                ],
+                locked,
+              ),
+            }
+          : {}),
+      })),
       checklist: tasks.map((task) => ({
         ...task,
+        split: !task.difference
+          ? splitSeed(
+              day,
+              rows,
+              task.cases.map((c) => c.key),
+              locked,
+            )
+          : undefined,
         cases: task.cases.map((c) => ({
           ...c,
           latest: steps.find((s) => s.caseId === c.caseId),

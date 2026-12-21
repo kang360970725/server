@@ -460,15 +460,36 @@ const free = (r: Row) =>
         r.status,
       ) &&
       r.evidence !== 'reference'));
-function cashWarnings(sources: Row[], targets: Row[], r: Row, live: Event[]) {
+type Notice = {
+  level: 'stop' | 'review' | 'candidate' | 'info';
+  message: string;
+};
+function notices(fields: Notice[]) {
+  const unique = [...new Map(fields.map((n) => [n.message, n])).values()];
+  // Retain the flat field for clients deployed before tiered notices.
+  return { notices: unique, warnings: unique.map((n) => n.message) };
+}
+function cashWarnings(
+  sources: Row[],
+  targets: Row[],
+  r: Row,
+  live: Event[],
+  denied = false,
+) {
   const b = r.bill;
-  if (!b) return [];
-  const warnings = new Set<string>();
-  if (r.refundTrace?.block) warnings.add(r.refundTrace.block);
-  if (r.poolStale) warnings.add('退款或订单变化，原核销需复核');
+  if (!b) return notices([]);
+  const fields: Notice[] = [];
+  const add = (level: Notice['level'], message: string) =>
+    fields.push({ level, message });
+  if (denied && !r.refundTrace?.block)
+    add('stop', '涉及退款、补收登记或凭证不完整，暂停分配');
+  if (r.refundTrace?.block) add('stop', r.refundTrace.block);
+  if (r.poolStale) add('stop', '退款或订单变化，原核销需复核');
   if (r.status === 'ambiguous')
-    warnings.add('多笔同额争用，请逐笔核实付款凭证');
-  if (r.receipt) warnings.add('已有配对 ' + r.receipt.serial);
+    add('review', '多笔同额争用，请逐笔核实付款凭证');
+  if (r.status === 'candidate' && r.candidates?.some((c) => c.shared))
+    add('review', '同一订单还有其他流水候选，请核对付款凭证');
+  if (r.receipt) add('info', '已有配对 ' + r.receipt.serial);
   const rows = [...new Set([...sources, ...targets])];
   const available = b.cents - (r.refundEffect || 0) - (r.poolUsed || 0);
   const competing = sources.filter(
@@ -479,7 +500,8 @@ function cashWarnings(sources: Row[], targets: Row[], r: Row, live: Event[]) {
       x.bill.cents - (x.refundEffect || 0) - (x.poolUsed || 0) === available,
   );
   if (available > 0 && free(r) && competing.length)
-    warnings.add(
+    add(
+      'candidate',
       '另有同额可用流水，尾号 ' +
         competing.map((x) => x.bill.refs[0].slice(-6)).join('、') +
         '，请核对付款人',
@@ -495,12 +517,18 @@ function cashWarnings(sources: Row[], targets: Row[], r: Row, live: Event[]) {
       .map((x) => x.receipt.serial),
   );
   for (const c of r.candidates || []) candidates.add(c.serial);
-  if (candidates.size > 1)
-    warnings.add('同额候选 ' + [...candidates].join('、') + '，不可重复分配');
+  if (available > 0 && free(r) && candidates.size > 1)
+    add(
+      'candidate',
+      '同额候选 ' + [...candidates].join('、') + '，不可重复分配',
+    );
   for (const e of live)
     if (e.lineKey === b.key)
-      warnings.add('已分配 ' + e.serial + ' ¥' + (e.cents / 100).toFixed(2));
-  return [...warnings];
+      add(
+        available > 0 ? 'review' : 'info',
+        '已分配 ' + e.serial + ' ¥' + (e.cents / 100).toFixed(2),
+      );
+  return notices(fields);
 }
 export async function poolBook(
   tx: Db,
@@ -616,12 +644,7 @@ export async function poolBook(
         remaining: blocked ? 0 : Math.max(0, net - used),
         trace: r.refundTrace,
         net,
-        warnings: [
-          ...cashWarnings(sources, targets, r, live),
-          ...(denied && !r.refundTrace?.block
-            ? ['流水存在退款、补收登记或凭证不完整，暂不可分配']
-            : []),
-        ],
+        ...cashWarnings(sources, targets, r, live, denied),
         blocked,
         status: r.status,
         paired: r.receipt?.serial,
@@ -702,7 +725,7 @@ export async function poolBook(
         serial: o.autoSerial,
         receiptId: t.id,
         mode,
-        warnings: cashWarnings(sources, targets, r, live),
+        ...cashWarnings(sources, targets, r, live),
         eligible,
         status: r.status,
       },
@@ -843,14 +866,28 @@ function planPart(book: Book, input: PoolInput) {
     sourceAfter,
     sourceLeft: f.remaining - cents,
     targetLeft: t.remaining - cents,
-    warnings: [
-      ...new Set([
-        ...f.warnings,
-        ...(t.suggested && t.suggested !== lineKey
-          ? ['目标订单已试配另一笔收款，核实后才可改配']
-          : []),
-      ]),
-    ],
+    ...notices([
+      ...f.notices,
+      ...(t.suggested && t.suggested !== lineKey
+        ? [
+            {
+              level: 'review' as const,
+              message: '目标订单已试配另一笔收款，核实后才可改配',
+            },
+          ]
+        : []),
+      ...(!old && source.receipt && key(source.receipt.id) !== receiptId
+        ? [
+            {
+              level: 'review' as const,
+              message:
+                '这笔收款已试配 ' +
+                source.receipt.serial +
+                '，请先核实改配依据',
+            },
+          ]
+        : []),
+    ]),
     basis,
     serial: t.serial,
     cents,
@@ -1004,7 +1041,7 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
   const book = await poolBook(tx, read, day, sourceDay);
   const planned = parts.map((p) => planPart(book, { ...p, day, sourceDay }));
   const pairs = new Set<string>(),
-    warnings = new Set<string>();
+    fields: Notice[] = [];
   const funds = new Map<
     string,
     {
@@ -1062,7 +1099,7 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
     funds.set(e.lineKey, f);
     total += e.cents;
     if (e.sourceId) inherited += e.cents;
-    for (const w of preview.warnings) warnings.add(w);
+    fields.push(...preview.notices);
   }
   const { before, sourceBefore } = planned[0].preview;
   const after = before + (day === sourceDay ? inherited : total);
@@ -1077,7 +1114,7 @@ export async function previewGroup(tx: Db, read: Read, body: GroupInput) {
     inherited,
     items: [...items.values()],
     funds: [...funds.values()],
-    warnings: [...warnings],
+    ...notices(fields),
     allocations: planned.map(({ entry: e }) => ({
       ref: e.ref,
       serial: e.serial,

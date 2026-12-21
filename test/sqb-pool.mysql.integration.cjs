@@ -282,6 +282,27 @@ async function run() {
     assert.equal((await api.list({ day })).remainingDifference, 0);
     const details = await api.analysis({ day });
     assert.equal(details.positive, 21800);
+    const seed = details.checklist.find((t) => t.split)?.split;
+    assert.equal(seed.receiptId, 'ORDER:' + dest.id);
+    assert.deepEqual(
+      seed.flows.map((f) => f.cents).sort((x, y) => x - y),
+      [1800, 20000],
+    );
+    assert.ok(details.cards.some((c) => c.kind === 'split' && c.split));
+    assert.equal(
+      (
+        await api.groupPreview({
+          day,
+          sourceDay: day,
+          parts: seed.flows.map((f) => ({
+            receiptId: seed.receiptId,
+            lineKey: f.lineKey,
+            cents: f.cents,
+          })),
+        })
+      ).total,
+      21800,
+    );
     assert.ok(
       details.checklist.some(
         (t) =>
@@ -372,6 +393,12 @@ async function run() {
     assert.equal(shared.items.length, 2);
     assert.equal(shared.before, shared.after);
     const extra = await bill(day, 100, 'same-face');
+    const clean = (await book(day)).funds.find((f) => f.lineKey === extra.key);
+    assert.deepEqual(
+      clean.notices.map((n) => n.level),
+      ['candidate'],
+    );
+    assert.equal((await trial(4000, b)).notices[0].level, 'candidate');
     assert.ok(
       (await book(day)).funds
         .find((f) => f.lineKey === extra.key)
@@ -384,6 +411,28 @@ async function run() {
         parts: [link(day, src, a, 6000), link(day, extra, a, 2100)],
       }),
     );
+  }
+  {
+    const day = '2025-12-25';
+    const t = await order(day, 178, 'NORMAL');
+    await bill(day, 20, 'small');
+    await bill(day, 158, 'large');
+    const info = await api.analysis({ day });
+    const hint = info.checklist.find((t) => t.split)?.split;
+    assert.equal(hint.receiptId, 'ORDER:' + t.id);
+    assert.equal(hint.cents, 17800);
+    const conflict = await bill(day, 88, 'shared-88');
+    await order(day, 88, 'CO-1');
+    await order(day, 88, 'CO-2');
+    const flagged = (await book(day)).funds.find(
+      (f) => f.lineKey === conflict.key,
+    );
+    assert.ok(flagged.notices.some((n) => n.level === 'review'));
+    await bill(day, -1, 'small');
+    const held = (await book(day)).funds.find((f) => f.ref === 'small');
+    assert.ok(held.notices.some((n) => n.level === 'stop'));
+    assert.equal(held.remaining, 0);
+    assert.ok(!(await api.analysis({ day })).checklist.some((t) => t.split));
   }
   console.log('pool integration passed');
 }
