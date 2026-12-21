@@ -16,13 +16,14 @@ import { firstDispatches } from './sqb-offset';
 type Db = Prisma.TransactionClient;
 export type BalanceCase = Case & { cardId?: string; memberCode?: string };
 export type BalanceRequest = BalanceCase & {
-  mode: 'note' | 'credit';
+  mode: 'note' | 'credit' | 'income';
   token: string;
   note: string;
   reference: string;
   confirmed: boolean;
 };
 export type BalanceSummary = {
+  claim?: string;
   gameId: string;
   cents: number;
   serials: string[];
@@ -64,10 +65,12 @@ async function resolveMember(
   linked: number | undefined,
   code: string,
 ) {
-  const cards = await db.memberGameCard.findMany({
-    where: { gameUniqueId: gameId },
-    select: { userId: true },
-  });
+  const cards = !gameId
+    ? []
+    : await db.memberGameCard.findMany({
+        where: { gameUniqueId: gameId },
+        select: { userId: true },
+      });
   const ids = new Set(cards.map((c) => c.userId));
   if (linked) ids.add(linked);
   if (ids.size > 1)
@@ -145,6 +148,41 @@ export async function balanceOptions(
   )
     return reject();
   const held = last?.action === 'balance_note';
+  // An unallocated receipt can only be posted from its separately recorded claim.
+  const prior = (last?.snapshot as unknown as { balance?: BalanceSummary })
+    ?.balance;
+  const claim = held
+    ? prior?.claim
+    : last?.action === 'investigate'
+      ? ['会员充值', '预存款', '其他收入'].find(
+          (c) => last.reference === '认领待核 · ' + c,
+        )
+      : undefined;
+  if (claim && !held) {
+    const original = (last.snapshot as unknown as Row)?.bill;
+    if (
+      !original ||
+      original.key !== bill.key ||
+      original.cents !== bill.cents ||
+      original.time !== bill.time ||
+      original.refs?.[0] !== bill.refs[0] ||
+      source.receipt ||
+      source.mergeLocked
+    )
+      return reject();
+    if (
+      rows.some(
+        (r) =>
+          r.receipt &&
+          r.receipt.cents === bill.cents &&
+          !r.decision &&
+          !['matched', 'offset'].includes(r.status),
+      )
+    )
+      throw new ConflictException(
+        '当天还有同额收款待核实，请先排除订单或充值重复入账',
+      );
+  }
   if (
     !held &&
     (source.status !== 'billOnly' ||
@@ -176,8 +214,6 @@ export async function balanceOptions(
     },
   });
   let receipts: Receipt[], selected: string;
-  const prior = (last?.snapshot as unknown as { balance?: BalanceSummary })
-    ?.balance;
   if (held) {
     if (
       !prior ||
@@ -194,6 +230,10 @@ export async function balanceOptions(
       return reject();
     receipts = group.flatMap((r) => (r.receipt?.orderId ? [r.receipt] : []));
     selected = source.groupId;
+    if (claim && (claim !== '预存款' || receipts.length)) return reject();
+  } else if (claim) {
+    receipts = [];
+    selected = 'claim:' + claim;
   } else {
     const cards = analyse(
       day,
@@ -215,11 +255,10 @@ export async function balanceOptions(
     selected = cards[0].id;
   }
   const orders = receipts.map((r) => meta.find((o) => o.id === r.orderId));
-  const gameId = orders[0]?.customerGameId?.trim();
+  const gameId = claim ? '' : orders[0]?.customerGameId?.trim();
   const cents = bill.cents - receipts.reduce((n, r) => n + r.cents, 0);
   if (
-    !/^\d{5,32}$/.test(gameId || '') ||
-    /^0+$/.test(gameId) ||
+    (!claim && (!/^\d{5,32}$/.test(gameId || '') || /^0+$/.test(gameId))) ||
     !Number.isSafeInteger(cents) ||
     cents <= 0 ||
     (held && (gameId !== prior.gameId || cents !== prior.cents)) ||
@@ -257,7 +296,7 @@ export async function balanceOptions(
       },
     });
     if (inUse) return;
-    await verifyMergeOrders(db, receipts);
+    if (!claim) await verifyMergeOrders(db, receipts);
   }
   const duplicate = rows.some(
     (r) => r !== source && r.bill?.refs.some((ref) => bill.refs.includes(ref)),
@@ -287,9 +326,10 @@ export async function balanceOptions(
       '当天已有待核对的同额充值，请先核实是否已经入账',
     );
 
-  const account = canCredit(u)
-    ? await resolveMember(db, gameId, linked[0], code)
-    : {};
+  const account =
+    canCredit(u) && (!claim || held || claim === '会员充值')
+      ? await resolveMember(db, gameId, linked[0], code)
+      : {};
   const token = createHash('sha256')
     .update(
       JSON.stringify([
@@ -297,6 +337,7 @@ export async function balanceOptions(
         caseId,
         version,
         selected,
+        claim,
         gameId,
         cents,
         bill.key,
@@ -310,6 +351,7 @@ export async function balanceOptions(
     .digest('hex');
   return {
     token,
+    claim,
     held,
     gameId,
     cents,
@@ -331,7 +373,7 @@ export async function postBalance(
   requireBalanceAccess(u, mode === 'credit');
   const note = typeof input.note === 'string' ? input.note.trim() : '';
   if (
-    !['credit', 'note'].includes(mode) ||
+    !['credit', 'note', 'income'].includes(mode) ||
     input.confirmed !== true ||
     !note ||
     note.length > 100
@@ -342,14 +384,27 @@ export async function postBalance(
     !plan ||
     plan.token !== input.token ||
     input.reference !== plan.bill.refs[0] ||
-    (plan.held && mode !== 'credit')
+    (plan.held && mode !== 'credit') ||
+    (mode === 'income' && plan.claim !== '其他收入') ||
+    (plan.claim &&
+      !plan.held &&
+      mode !==
+        { 会员充值: 'credit', 预存款: 'note', 其他收入: 'income' }[plan.claim])
   )
     return reject();
   const { orders, bill, cents, gameId, member } = plan;
   const operatorId = u.userId;
-  const status = mode === 'credit' ? '转入会员余额' : '客服余额留存';
+  const status =
+    mode === 'credit'
+      ? '转入会员余额'
+      : mode === 'income'
+        ? '其他收入'
+        : plan.claim
+          ? '预存款'
+          : '客服余额留存';
   const summary = status + ' ¥' + (cents / 100).toFixed(2) + ' · ' + note;
   const balance: BalanceSummary = {
+    ...(plan.claim ? { claim: plan.claim } : {}),
     gameId,
     cents,
     serials: orders.map((o) => o.serial),
@@ -406,7 +461,7 @@ export async function postBalance(
       reference: bill.refs[0],
       receivedAt: new Date(bill.time.replace(' ', 'T') + '+08:00'),
       remark: (
-        '收钱吧多付 ' +
+        (plan.claim ? '收钱吧认领 ' : '收钱吧多付 ') +
         day +
         ' · ' +
         bill.refs[0] +
@@ -435,7 +490,12 @@ export async function postBalance(
       version: version + 1,
       day,
       operatorId,
-      action: mode === 'credit' ? 'balance_credit' : 'balance_note',
+      action:
+        mode === 'credit'
+          ? 'balance_credit'
+          : mode === 'income'
+            ? 'other_income'
+            : 'balance_note',
       reference: bill.refs[0],
       verifiedKey: plan.held ? null : bill.key,
       note: summary,

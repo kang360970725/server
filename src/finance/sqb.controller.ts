@@ -1,3 +1,15 @@
+import {
+  poolSummary,
+  checkPoolSource,
+  poolBook,
+  applyPool,
+  poolPlan,
+  postPool,
+  undoPool,
+  type PoolInput,
+  type UndoPool,
+} from './sqb-pool';
+import { hourlyAudit } from './hourly-refund';
 import { buildChecklist, checklistSelect } from './sqb-checklist';
 import { isStored, storedFields } from './payment-source';
 import { MemberService } from '../member/member.service';
@@ -565,6 +577,14 @@ export class SqbController {
     return summary;
   }
 
+  @Post('hourly-audit')
+  @Permissions(view, manage)
+  async audit(@Body() body: { before?: number }) {
+    return this.db.$transaction((tx) => hourlyAudit(tx, body?.before), {
+      isolationLevel: 'RepeatableRead',
+    });
+  }
+
   @Post('list')
   @Permissions(view, manage)
   async list(@Body() { day }: { day: string }) {
@@ -596,6 +616,7 @@ export class SqbController {
           locks.has(identity(day, row)) ? { ...row, mergeLocked: true } : row,
       ),
       difference,
+      pool: poolSummary(rows),
       duplicateAdjustment: data.rows.reduce(
         (sum, r) => sum + (r.duplicateAdjustment || 0),
         0,
@@ -746,12 +767,16 @@ export class SqbController {
       syncMode: syncMode(),
       ...total(lines),
       count: lines.length,
-      rows: reviewedRows(
-        matchBills(day, lines as unknown as Bill[], receipts, decisions),
-        verified,
-        sources,
-        corrections,
-        linked,
+      rows: await applyPool(
+        db,
+        day,
+        reviewedRows(
+          matchBills(day, lines as unknown as Bill[], receipts, decisions),
+          verified,
+          sources,
+          corrections,
+          linked,
+        ),
       ),
     };
   }
@@ -845,7 +870,20 @@ export class SqbController {
   @Permissions(view, manage)
   async analysis(@Body() { day }: { day: string }) {
     const range = validateDay(day);
-    const rows = await this.checked(day);
+    const saved = await this.checked(day);
+    const rows = saved.map((r) =>
+      r.poolUsed && r.status === 'changed'
+        ? {
+            ...r,
+            poolUsed: undefined,
+            bill: r.bill && { ...r.bill, cents: r.bill.cents - r.poolUsed },
+            receipt: r.receipt && {
+              ...r.receipt,
+              cents: r.receipt.cents - r.poolUsed,
+            },
+          }
+        : r,
+    );
     if (!rows.length) throw new ConflictException('请先保存该日账单');
     const ids = [
       ...new Set(rows.map((r) => r.receipt?.orderId).filter(Boolean)),
@@ -1051,6 +1089,7 @@ export class SqbController {
       await this.db.$transaction(
         async (tx) => {
           if (exchange) {
+            await checkPoolSource(tx, exchange.refund.orderId);
             const source = await verifyExchangeSource(tx, day, exchange.refund);
             const live = new Map<string, Row[]>();
             for (const d of new Set([
@@ -1212,6 +1251,55 @@ export class SqbController {
     return { success: true };
   }
 
+  private readonly poolRead = (day: string, tx: Prisma.TransactionClient) =>
+    this.checked(day, tx);
+  @Post('pool')
+  @Permissions(view, manage)
+  async pool(@Body() body: Pick<PoolInput, 'day' | 'sourceDay'>) {
+    validateDay(body.day);
+    validateDay(body.sourceDay);
+    return (await poolBook(this.db, this.poolRead, body.day, body.sourceDay))
+      .data;
+  }
+  @Post('pool-preview')
+  @Permissions(view, manage)
+  async previewPool(@Body() body: PoolInput) {
+    validateDay(body.day);
+    validateDay(body.sourceDay);
+    return (await poolPlan(this.db, this.poolRead, body)).preview;
+  }
+  private async poolWrite<T>(
+    work: (tx: Prisma.TransactionClient) => Promise<T>,
+  ) {
+    try {
+      return await this.db.$transaction(work, {
+        isolationLevel: 'Serializable',
+        timeout: 30000,
+      });
+    } catch (e) {
+      if (['P2002', 'P2034'].includes(e.code))
+        throw new ConflictException('该笔资金已被处理，请刷新后核对');
+      throw e;
+    }
+  }
+  @Post('pool-confirm')
+  @Permissions(manage)
+  async confirmPool(@Req() req: Actor, @Body() body: PoolInput) {
+    requireBalanceAccess(req.user, false);
+    validateDay(body.day);
+    validateDay(body.sourceDay);
+    return this.poolWrite((tx) =>
+      postPool(tx, this.poolRead, body, req.user.userId),
+    );
+  }
+  @Post('pool-undo')
+  @Permissions(manage)
+  async reversePool(@Req() req: Actor, @Body() body: UndoPool) {
+    requireBalanceAccess(req.user, false);
+    validateDay(body.day);
+    return this.poolWrite((tx) => undoPool(tx, body, req.user.userId));
+  }
+
   @Post('balance-options')
   @Permissions(manage)
   async balancePreview(@Req() req: Actor, @Body() body: BalanceCase) {
@@ -1310,7 +1398,7 @@ export class SqbController {
     const history = new Map<string, SqbFollowUp[]>();
     const recalc = new Set([body.day, ...reviews.map((r) => r.day)]);
     for (const e of events) {
-      if (e.action === 'bundle') continue;
+      if (['bundle', 'pool_apply', 'pool_undo'].includes(e.action)) continue;
       if (e.action === 'sync' || e.action === 'upload') {
         const snapshot = e.snapshot as unknown as {
           rows: Row[];
@@ -1488,7 +1576,8 @@ export class SqbController {
     const source = openRows(await this.checked(day)).find(
       (r) => identity(day, r) === caseId,
     );
-    if (!source) throw new ConflictException('原记录已变化，请刷新');
+    if (!source || source.poolUsed || source.poolStale)
+      throw new ConflictException('原记录已变化，请刷新');
     const last = await this.db.sqbFollowUp.findFirst({
       where: { caseId },
       orderBy: { version: 'desc' },
@@ -1642,16 +1731,22 @@ export class SqbController {
       if (
         !row ||
         row.status === 'recovered' ||
+        row.decision?.reason.startsWith('资金池') ||
         row.decision?.reason.startsWith('组合核验 ') ||
         row.decision?.reason.startsWith('补收核验 ')
       )
         throw new ConflictException('已核验的组合或补收不可单笔撤销');
-      return this.db.sqbReview.deleteMany({ where: { day, id: undo } });
+      return this.poolWrite(async (tx) => {
+        if (row.receipt?.orderId)
+          await checkPoolSource(tx, row.receipt.orderId);
+        return tx.sqbReview.deleteMany({ where: { day, id: undo } });
+      });
     }
     const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
     if (
       !reason ||
       reason.length > 200 ||
+      reason.startsWith('资金池') ||
       reason.startsWith('补收核验 ') ||
       reason.startsWith('组合核验 ') ||
       !lineKey ||

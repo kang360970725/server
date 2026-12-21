@@ -20,9 +20,13 @@ describe('OrdersService confirmManualRefund', () => {
       findUnique: jest.fn().mockResolvedValue(refund),
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     };
+    const findPool = jest.fn().mockResolvedValue([]);
     const prisma = {
+      findPool,
       orderRefund,
       $transaction: jest.fn(async (callback: any) => callback({
+        $queryRawUnsafe: jest.fn(),
+        sqbFollowUp: {findMany: findPool},
         orderRefund: {
           ...orderRefund,
           findUnique: jest.fn().mockResolvedValue({ ...refund, status: 'SUCCESS', refundedAt: new Date() }),
@@ -34,6 +38,13 @@ describe('OrdersService confirmManualRefund', () => {
     (service as any).logOrderAction = jest.fn().mockResolvedValue(undefined);
     return { service, prisma, orderRefund };
   };
+
+  it('blocks a cash refund while the original payment is inherited', async () => {
+    const { service, prisma, orderRefund } = createService();
+    prisma.findPool.mockResolvedValue([{ caseId: 'pool:1', action: 'pool_apply' }]);
+    await expect(service.confirmManualRefund(303, 9, '凭证')).rejects.toThrow('资金已转');
+    expect(orderRefund.updateMany).not.toHaveBeenCalled();
+  });
 
   it('only closes the pending refund record and records confirmation metadata', async () => {
     const { service, orderRefund } = createService();

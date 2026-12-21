@@ -32,6 +32,9 @@ export function matchBills(
     bill?: Bill;
     receipt?: Receipt;
     decision?: Decision;
+    poolInherited?: number;
+    poolUsed?: number;
+    poolStale?: boolean;
     mergeLocked?: boolean;
     groupId?: string;
     groupKind?: string;

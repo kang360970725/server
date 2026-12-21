@@ -3,7 +3,13 @@ import type { Prisma } from '@prisma/client';
 // A member can pay externally. Only payment/reservation evidence identifies stored funds.
 export const storedWhere = {
   OR: [
-    { balanceSettlementMode: 'RESERVE_CAPTURE' },
+    // Keep NOT storedWhere true for legacy cash orders where the mode is NULL.
+    {
+      AND: [
+        { balanceSettlementMode: { not: null } },
+        { balanceSettlementMode: 'RESERVE_CAPTURE' },
+      ],
+    },
     { balanceReservationStatus: { not: null } },
     { balanceReservedAmount: { gt: 0 } },
     { balanceCapturedAmount: { gt: 0 } },

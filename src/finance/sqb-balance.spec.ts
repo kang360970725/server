@@ -191,3 +191,45 @@ it.each([
   expect(db.sqbFollowUp.create).not.toHaveBeenCalled();
   expect(db.sqbReview.createMany).not.toHaveBeenCalled();
 });
+
+it('blocks unallocated receipts with stale evidence, an existing recharge or an attempted change of purpose', async () => {
+  const { db, svc, bill, body, rows } = setup();
+  const previous = {
+    version: 1,
+    action: 'investigate',
+    reference: '认领待核 · 其他收入',
+    snapshot: { bill },
+  };
+  const input = { ...body, version: 1 };
+  const only = [rows[0]];
+  db.sqbFollowUp.findFirst.mockResolvedValueOnce({
+    ...previous,
+    snapshot: { bill: { ...bill, cents: 99 } },
+  });
+  await expect(balanceOptions(db, only, finance, input)).rejects.toThrow(
+    '变化',
+  );
+  db.sqbFollowUp.findFirst.mockResolvedValueOnce(previous);
+  await expect(
+    balanceOptions(
+      db,
+      [
+        ...only,
+        {
+          ...rows[1],
+          receipt: { ...rows[1].receipt, cents: bill.cents, kind: 'RECHARGE' },
+        },
+      ],
+      finance,
+      input,
+    ),
+  ).rejects.toThrow('同额');
+  db.sqbFollowUp.findFirst.mockResolvedValueOnce(previous);
+  const plan = await balanceOptions(db, only, finance, input);
+  db.sqbFollowUp.findFirst.mockResolvedValueOnce(previous);
+  await expect(
+    postBalance(db, svc, only, finance, { ...input, token: plan.token }),
+  ).rejects.toThrow('变化');
+  expect(svc.creditSqbBalanceTx).not.toHaveBeenCalled();
+  expect(db.sqbReview.createMany).not.toHaveBeenCalled();
+});

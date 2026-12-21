@@ -29,7 +29,7 @@ export type ReceiptItem = {
 
 export function reconcileReceipts(receipts: ReceiptItem[]) {
   const bucket = () => ({ orderIds: new Set<number>(), manualOrderIds: new Set<number>(),
-    held: 0, allPaid: 0, orderPaid: 0, orderCash: 0, balance: 0, manual: 0, recharge: 0, rechargeCount: 0,
+    other: 0, held: 0, allPaid: 0, orderPaid: 0, orderCash: 0, balance: 0, manual: 0, recharge: 0, rechargeCount: 0,
     grossCashReceipt: 0, refund: 0, refundCount: 0, cashRefund: 0, balanceRefund: 0,
     offlineOrderIds: new Set<number>(), offline: 0, onlineOrderIds: new Set<number>(), online: 0,
     dispatcherMap: new Map<string, any>(), offlineDispatcherMap: new Map<string, any>(), detailRows: [] as any[] });
@@ -40,12 +40,13 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
     const day = days.get(axis)!;
     const cents = Math.round(Number(item.paidAmount) * 100);
     const held = item.kind === 'BALANCE_NOTE';
+    const other = item.kind === 'OTHER_INCOME';
     const recharge = item.kind === 'RECHARGE';
     const correction = item.channel === 'SQB_DUPLICATE_VOID';
     const refund = item.kind === 'REFUND' && !correction;
     const cash = item.channel !== 'BALANCE';
     const normalizedChannel = String(item.channel || '').trim().toUpperCase();
-    const offline = correction || !held && !recharge && !refund && ['MANUAL', 'MANUAL_SHOUQIANBA', 'MANUAL_CONFIRMED'].includes(normalizedChannel);
+    const offline = correction || !other && !held && !recharge && !refund && ['MANUAL', 'MANUAL_SHOUQIANBA', 'MANUAL_CONFIRMED'].includes(normalizedChannel);
     // 只有具备平台交易回执的明确渠道才能标记为“线上自动验证”；未知历史渠道不得推断为已验证。
     const online = !recharge && !refund && ['SHOUQIANBA_WAP', 'MINIAPP_WECHAT'].includes(normalizedChannel);
     // 当前业务约定：非小程序外部收款均为收钱吧；储值消费不重复计现金。
@@ -60,13 +61,14 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
       cashAmount: cash ? cents / 100 : 0, netRevenueAmount: cash ? cents / 100 : 0,
       dispatcherLabel: item.dispatcherName || '未指定',
       dispatcherUserType: item.dispatcherUserType || 'UNKNOWN',
-      receiptTypeLabel: held ? '客服余额留存' : correction ? '重复派单冲减' : refund ? '订单退款' : recharge ? '会员充值' : item.kind === 'SUPPLEMENT' ? '订单补收' : '订单收款',
+      receiptTypeLabel: other ? '其他收入' : held ? '客服余额留存' : correction ? '重复派单冲减' : refund ? '订单退款' : recharge ? '会员充值' : item.kind === 'SUPPLEMENT' ? '订单补收' : '订单收款',
       channelLabel: channelLabelMap[normalizedChannel] || (recharge ? '会员充值' : '其他收款'),
       reconciliationType: refund ? 'REFUND' : offline ? 'OFFLINE' : online ? 'ONLINE' : recharge ? 'RECHARGE' : 'OTHER',
       reconciliationLabel: held ? '已核实，未入会员钱包' : correction ? '已核实重复派单' : refund ? '退款已完成' : offline ? '线下待人工核对' : online ? '线上自动验证' : recharge ? '会员充值' : '其他',
       hasExternalPaymentReference: Boolean(item.providerSn || item.transactionId || item.clientSn) };
     for (const b of [total, day]) {
-      if (held) b.held += cents;
+      if (other) b.other += cents;
+      else if (held) b.held += cents;
       else if (recharge) { b.recharge += cents; b.rechargeCount++; }
       else if (refund) {
         b.refund += Math.abs(cents); b.refundCount++;
@@ -85,7 +87,7 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
       if (cash && !refund) b.grossCashReceipt += cents;
       if (manual) b.manual += cents;
     }
-    if (!held && !recharge && !refund && manual) {
+    if (!other && !held && !recharge && !refund && manual) {
       const key = String(item.dispatcherId || 0);
       if (!day.dispatcherMap.has(key)) day.dispatcherMap.set(key, { dispatcherId: item.dispatcherId || null,
         dispatcherName: detail.dispatcherLabel, dispatcherLabel: detail.dispatcherLabel,
@@ -104,7 +106,7 @@ export function reconcileReceipts(receipts: ReceiptItem[]) {
     day.detailRows.push(detail);
   }
   const summarize = (b: ReturnType<typeof bucket>) => ({
-    heldBalanceTotal: b.held / 100, allOrderCount: b.orderIds.size, allPaidAmountTotal: b.allPaid / 100,
+    otherIncomeTotal: b.other / 100, heldBalanceTotal: b.held / 100, allOrderCount: b.orderIds.size, allPaidAmountTotal: b.allPaid / 100,
     grossCashReceiptAmountTotal: b.grossCashReceipt / 100,
     refundAmountTotal: b.refund / 100, refundCount: b.refundCount,
     cashRefundAmountTotal: b.cashRefund / 100, memberBalanceRefundAmountTotal: b.balanceRefund / 100,

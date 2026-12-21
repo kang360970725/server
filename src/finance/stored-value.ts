@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { receiptRange } from './receipt-reconciliation';
 import { storedWhere } from './payment-source';
@@ -5,6 +6,7 @@ import { storedWhere } from './payment-source';
 const select = {
   id: true,
   autoSerial: true,
+  updatedAt: true,
   customerUserId: true,
   customerGameId: true,
   projectId: true,
@@ -161,7 +163,7 @@ export function storedReport(day: string, orders: Order[], entries: Entry[]) {
       if (!held && debit === credit && service > 0)
         issues.push('会员净扣为零，仍有服务者收益');
       const first = o.dispatches[0];
-      const end = first?.archivedAt || first?.completedAt;
+      const end = first?.completedAt || first?.archivedAt;
       const seconds =
         first?.acceptedAllAt && end
           ? Math.floor((+end - +first.acceptedAllAt) / 1000)
@@ -222,6 +224,7 @@ export function storedReport(day: string, orders: Order[], entries: Entry[]) {
     orders: ReturnType<typeof expose>[];
     risk: number;
     serviceRisk: number;
+    token: string;
   }[] = [];
   const claimed = new Set<number>();
   for (const r of rows) {
@@ -249,6 +252,16 @@ export function storedReport(day: string, orders: Order[], entries: Entry[]) {
       .filter((x) => x.seconds != null && x.seconds >= 0 && x.seconds <= 60);
     groups.push({
       orders: group.map(expose),
+      token: createHash('sha256')
+        .update(
+          JSON.stringify(
+            group.map((x) => {
+              const o = orders.find((o) => o.id === x.id);
+              return [x, o.updatedAt, o.status, byOrder.get(x.id)];
+            }),
+          ),
+        )
+        .digest('hex'),
       risk: early.reduce((a, x) => a + x.net, 0),
       serviceRisk: early.reduce((a, x) => a + x.service, 0),
     });

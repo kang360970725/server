@@ -201,7 +201,7 @@ export function buildChecklist(
             time: local(d.assignedAt),
             label: serial + ' 派单',
           });
-        if (d.archivedAt)
+        if (d.archivedAt && (!d.completedAt || +d.archivedAt < +d.completedAt))
           task.events.push({
             time: local(d.archivedAt),
             label: serial + ' 存单',
@@ -537,7 +537,7 @@ export function buildChecklist(
         : positive
           ? '收款待认领'
           : early
-            ? '优先查前一晚付款'
+            ? '查前一晚付款'
             : initial
               ? '已记收款，缺付款依据'
               : '差额待核',

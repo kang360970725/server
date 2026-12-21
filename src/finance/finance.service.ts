@@ -781,7 +781,7 @@ export class FinanceService {
                             latestPayment: { select: { paymentNo: true, clientSn: true, providerSn: true, transactionId: true } } } } },
                 }),
                 tx.sqbFollowUp.findMany({
-                    where: { day: { gte: range.startDate, lte: range.endDate }, action: { in: ['balance_note','balance_credit'] } },
+                    where: { day: { gte: range.startDate, lte: range.endDate }, action: { in: ['balance_note','balance_credit','other_income'] } },
                     select: { caseId: true, action: true, snapshot: true, operatorId: true },
                 }),
             ]);
@@ -839,9 +839,9 @@ export class FinanceService {
             // After transfer only the settled recharge supplies the original receipt.
             const posted = new Set(balances.filter(b => b.action === 'balance_credit').map(b => b.caseId));
             for (const b of balances) {
-                if (b.action !== 'balance_note' || posted.has(b.caseId)) continue;
+                if (!['balance_note','other_income'].includes(b.action) || posted.has(b.caseId)) continue;
                 const {bill, balance} = b.snapshot as any;
-                items.push({ receiptId: 'CREDIT:' + bill.key, kind: 'BALANCE_NOTE', autoSerial: '留存 ' + bill.refs[0],
+                items.push({ receiptId: 'CREDIT:' + bill.key, kind: b.action==='other_income'?'OTHER_INCOME':'BALANCE_NOTE', autoSerial: (b.action==='other_income'?'其他收入 ':'留存 ') + bill.refs[0],
                     paymentTime: new Date(bill.time.replace(' ', 'T') + '+08:00'), paidAmount: balance.cents / 100,
                     channel: 'MANUAL', orderSource: 'SQB_BALANCE', dispatcherId: b.operatorId });
             }

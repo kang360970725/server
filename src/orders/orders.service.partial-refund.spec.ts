@@ -63,6 +63,7 @@ describe('manual hourly order with a separate supplement', () => {
     };
     const tx = {
       $queryRaw: jest.fn(),
+      orderReceipt:{findMany:jest.fn().mockResolvedValue([])},
       order: { findUnique: async () => order, update: jest.fn() },
       orderRefund: { aggregate: async () => ({_sum: {amount: lockedRefund}}), create: jest.fn(async ({data}: any) => ({...data, id: 33})) },
     };
@@ -74,7 +75,7 @@ describe('manual hourly order with a separate supplement', () => {
       logOrderAction: jest.fn(), getOrderDetail: jest.fn(), rollbackOrderMemberBenefitsTx: jest.fn(),
       reverseMemberBalanceLotsTx: jest.fn(), rebuildPerformanceAndFinanceByOrderId: jest.fn(),
     });
-    return {service, tx};
+    return {service, tx, order};
   }
   it('counts the supplement and retains the order for the remaining service', async () => {
     const {service, tx} = fixture();
@@ -83,6 +84,24 @@ describe('manual hourly order with a separate supplement', () => {
       amount: 105.25, refundType: 'PARTIAL', status: 'MANUAL_REQUIRED', remainingAmount: 44.75,
     })});
     expect(tx.order.update).toHaveBeenCalledWith({where: {id: 8}, data: {settlementBaseAmount: 44.75}});
+  });
+  it.each([null, 55])('refunds the remaining 96 after a 96+48 hourly receipt and 48 partial, member %s',async (customerUserId)=>{
+    const {service,tx,order}=fixture(48);
+    order.customerUserId=customerUserId;
+    order.paidAmount=144;
+    order.latestPayment.amount=96;
+    service.prisma.orderRefund.aggregate=tx.orderRefund.aggregate;
+    service.reverseFullRefundTx=jest.fn();
+    tx.orderReceipt.findMany.mockResolvedValue([{kind:'INITIAL',amount:96},{kind:'SUPPLEMENT',amount:48}]);
+    await service.refundOrder(8,9,'核实退单');
+    expect(tx.orderRefund.create).toHaveBeenCalledWith({data:expect.objectContaining({amount:96,refundType:'FULL',remainingAmount:0})});
+    expect(service.reverseFullRefundTx).toHaveBeenCalledTimes(1);
+  });
+  it('rejects an inconsistent receipt under the order lock',async()=>{
+    const {service,tx}=fixture();
+    tx.orderReceipt.findMany.mockResolvedValue([{kind:'INITIAL',amount:100},{kind:'SUPPLEMENT',amount:50}]);
+    await expect(service.refundOrder(8,9)).rejects.toThrow('补收记录不符');
+    expect(tx.orderRefund.create).not.toHaveBeenCalled();
   });
   it('rejects concurrent changes and over-refunds', async () => {
     const {service, tx} = fixture(20);

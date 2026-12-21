@@ -120,6 +120,10 @@ it('12/19 traces the old hourly supplement, refund split, upgrade and unclaimed 
     refundType: type,
   });
   const old = order(1, 96, '18:28:35', 0);
+  Object.assign(old.m.dispatches[0], {
+    archivedAt: at('21:04:16'),
+    completedAt: at('21:04:16'),
+  });
   old.m.refunds = [pending(48, '21:03:54', 'PARTIAL'), pending(48, '21:04:16')];
   flow(96, '18:27:58', old.row);
   const supplement = {
@@ -158,6 +162,7 @@ it('12/19 traces the old hourly supplement, refund split, upgrade and unclaimed 
     100000, -14400, -4800, 8200, 0, 0, 0,
   ]);
   expect(tasks[0].title).toContain('待认领');
+  expect(tasks[1].events.map((x) => x.label).join()).not.toContain(' 存单');
   expect(tasks[1].reason.join('')).toContain('小时单补收');
   expect(tasks[1].events.map((x) => x.label).join()).toContain('部分退单');
   expect(tasks[2].title).toContain('补差价');

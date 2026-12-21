@@ -162,8 +162,8 @@ async function readFlows(
  UNION ALL SELECT DATE_FORMAT(paidAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'income','会员充值',rechargeNo,
  IF(channel<>'MANUAL' AND JSON_TYPE(JSON_EXTRACT(notifyRaw,'$.amount.total'))='INTEGER',JSON_UNQUOTE(JSON_EXTRACT(notifyRaw,'$.amount.total'))/100,payAmount),channel
  FROM member_recharge_orders WHERE status='SUCCESS'
- UNION ALL SELECT h.day,'income','客服余额留存',h.reference,CAST(JSON_UNQUOTE(JSON_EXTRACT(h.snapshot,'$.balance.cents')) AS DECIMAL(12,2))/100,'MANUAL'
- FROM sqb_follow_ups h WHERE h.action='balance_note'
+ UNION ALL SELECT h.day,'income',IF(h.action='other_income','其他收入','客服余额留存'),h.reference,CAST(JSON_UNQUOTE(JSON_EXTRACT(h.snapshot,'$.balance.cents')) AS DECIMAL(12,2))/100,'MANUAL'
+ FROM sqb_follow_ups h WHERE h.action IN ('balance_note','other_income')
  AND NOT EXISTS (SELECT 1 FROM sqb_follow_ups c WHERE c.caseId=h.caseId AND c.action='balance_credit')
  UNION ALL SELECT DATE_FORMAT(createdAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'income','线下费用实收',CONCAT('OFF-',id),amount,'EXTERNAL' FROM offline_fee_bill_payments WHERE source='EXTERNAL'
  UNION ALL SELECT DATE_FORMAT(refundedAt + INTERVAL 8 HOUR,'%Y-%m-%d'),'refund','订单退款',refundNo,amount,channel FROM order_refunds WHERE status='SUCCESS' AND channel NOT IN ('BALANCE','CUSTOMER_SERVICE_BALANCE','SQB_DUPLICATE_VOID')

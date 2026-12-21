@@ -1,3 +1,4 @@
+import { checkPoolSource } from '../finance/sqb-pool';
 import { getStoreDashboard } from './store-dashboard';
 import { canMemberEnterTournament, tournamentMemberEligibilitySelect } from '../live-tournament/live-tournament.eligibility';
 import { recordTournamentReminder, tournamentReminderCandidates, tournamentWechatScheduleRemark } from '../live-tournament/live-tournament.reminders';
@@ -11,6 +12,7 @@ import {PrismaService} from '../prisma/prisma.service';
 import {CreateOrderDto} from './dto/create-order.dto';
 import {AcceptDispatchDto} from './dto/accept-dispatch.dto';
 import {MarkPaidDto} from './dto/mark-paid.dto';
+import {manualHourlyPaid, receiptConflict} from '../finance/hourly-refund';
 import {paymentEvidence, requireManualPayment} from '../finance/sqb-duplicate-payment';
 import {recordOrderSupplementTx} from '../finance/order-receipts.util';
 import {
@@ -3700,7 +3702,7 @@ export class OrdersService {
 
     // Prefer the receipt snapshot when a negotiated basis is higher than the new payment.
     private async needsHourlyNetBasis(db: Pick<PrismaService, 'orderReceipt'>, order: any) {
-        if (order.customerUserId || order.isGifted || order.balanceSettlementMode === 'RESERVE_CAPTURE'
+        if ((order.customerUserId && manualHourlyPaid(order) === null) || order.isGifted || order.balanceSettlementMode === 'RESERVE_CAPTURE'
             || this.getBillingModeFromOrder(order) !== BillingMode.HOURLY) return false;
         if (order.refunds?.length || Number(order.paidAmount) > Number(order.settlementBaseAmount ?? 0)) return true;
         if (Number(order.paidAmount) >= Number(order.settlementBaseAmount ?? 0)) return false;
@@ -3843,7 +3845,7 @@ export class OrdersService {
         }
 
         order.reconciliationLogs = await this.prisma.userLog.findMany({
-            where: {targetType: 'ORDER', targetId: id, action: {in: ['SQB_DUPLICATE_VOID', 'SQB_DUPLICATE_KEEP', 'SQB_BALANCE_NOTE', 'SQB_BALANCE_CREDIT']}},
+            where: {targetType: 'ORDER', targetId: id, action: {in: ['STORED_DUPLICATE_REFUND', 'STORED_DUPLICATE_KEEP', 'SQB_DUPLICATE_VOID', 'SQB_DUPLICATE_KEEP', 'SQB_BALANCE_NOTE', 'SQB_BALANCE_CREDIT']}},
             orderBy: {id: 'desc'},
             select: {id: true, userId: true, createdAt: true, action: true, remark: true},
         });
@@ -3928,7 +3930,8 @@ export class OrdersService {
         const walletTxs = await this.prisma.walletTransaction.findMany({
             where: {
                 OR: [{orderId: id}, ...(activeRenewalWalletTxIds.length ? [{id: {in: activeRenewalWalletTxIds}}] : [])],
-                status: {not: 'REVERSED'}, // ❗ 已冲正流水不参与当前统计
+                status: {not: 'REVERSED'}, // 原收益已排除，其冲正及会员退回不能再计入服务者收益
+                sourceType: {notIn: ['ORDER_REFUND','REFUND_REVERSAL']},
             },
             select: {
                 userId: true,
@@ -4129,6 +4132,7 @@ export class OrdersService {
 
         return {
             ...order,
+            manualHourlyPaidCents: manualHourlyPaid(order),
             hourlyNetBasis: await this.needsHourlyNetBasis(this.prisma, order),
             orderSourceLabel,
             paymentChannel,
@@ -4450,6 +4454,10 @@ export class OrdersService {
         }
 
         const dispatch = await this.prisma.$transaction(async (tx) => {
+            if (order.status === 'ARCHIVED') {
+                await tx.$queryRawUnsafe('SELECT id FROM `Order` WHERE id = ? FOR UPDATE', orderId);
+                await checkPoolSource(tx, orderId);
+            }
             // 创建本轮派单
             const createdDispatch = await tx.orderDispatch.create({
                 data: {
@@ -6124,6 +6132,103 @@ export class OrdersService {
         }
     }
 
+    // Only invoked after the finance controller locks the selected pair and rebuilds the duplicate report.
+    async refundStoredDuplicateTx(tx: Prisma.TransactionClient, input: {
+        orderId: number; keepOrderId: number; operatorId: number; note: string; day: string;
+        cents: number; service: number;
+    }) {
+        const {orderId, keepOrderId, operatorId, cents, note} = input;
+        const [order, keep] = await Promise.all([orderId, keepOrderId].map(id => tx.order.findUnique({
+            where: {id}, include: {
+                payments: {where: {status: 'SUCCESS'}}, memberBalanceReservation: true,
+                refunds: {where: {status: {not: 'FAILED'}}}, settlements: true,
+                dispatches: {include: {participants: true}},
+            },
+        })));
+        if (!order?.customerUserId || !keep || orderId === keepOrderId ||
+            order.customerUserId !== keep.customerUserId || order.projectId !== keep.projectId ||
+            (order.customerGameId?.trim() && keep.customerGameId?.trim() && order.customerGameId.trim() !== keep.customerGameId.trim()) ||
+            !Number.isSafeInteger(cents) || cents <= 0 ||
+            [order, keep].some(o => o.isTestPayment || o.isGifted || o.refunds.length ||
+                !['COMPLETED','REVIEWED','WAIT_REVIEW'].includes(o.status) ||
+                (o.memberBalanceReservation && o.memberBalanceReservation.status !== 'SETTLED') ||
+                this.toAmountFen(Number(o.paidAmount)) !== cents ||
+                (o.balanceSettlementMode === 'RESERVE_CAPTURE' && !o.memberBalanceReservation) ||
+                o.payments.some(p => p.isTestPayment || p.channel !== 'BALANCE' || p.currency !== 'CNY') ||
+                o.payments.reduce((sum,p) => sum + this.toAmountFen(Number(p.amount)), 0) !== cents) ||
+            await tx.userLog.findFirst({where: {targetType: 'ORDER', targetId: orderId, action: 'STORED_DUPLICATE_KEEP'}}) ||
+            await tx.liveTournamentEntry.findFirst({where: {orderId}})) {
+            throw new ConflictException('仅支持已结算、无退款的纯储值重复订单，请核实两笔订单');
+        }
+        const memberId = order.customerUserId;
+        const rows = () => tx.walletTransaction.findMany({where: {orderId}});
+        const before = await rows();
+        const earnings = before.filter(e => e.sourceType === 'ORDER_SETTLEMENT');
+        const deposits = before.filter(e => e.sourceType === 'ORDER_PAYMENT_BALANCE');
+        const signed = (e: typeof before[number]) => this.toAmountFen(e.amount) * (e.direction === 'OUT' ? -1 : 1);
+        if (before.some(e => ['ORDER_SETTLEMENT_RECALC','ORDER_SETTLEMENT_REVERSAL','ORDER_SETTLEMENT_ORPHAN_REVERSAL',
+                'REFUND_REVERSAL','ORDER_REFUND'].includes(e.sourceType)) ||
+            earnings.some(e => !['AVAILABLE','FROZEN'].includes(e.status) ||
+                !order.settlements.some(s => s.id === e.sourceId && s.userId === e.userId)) ||
+            order.settlements.some(s => Math.round(Number(s.finalEarnings)*100) !==
+                earnings.filter(e => e.sourceId === s.id).reduce((n,e) => n + signed(e), 0)) ||
+            deposits.length !== order.payments.length || order.payments.some(p => !deposits.some(d =>
+                d.sourceId === p.id && d.userId === memberId && d.status === 'AVAILABLE' &&
+                d.direction === 'OUT' && d.bizType === 'MEMBER_ORDER_CONSUME' && -signed(d) === this.toAmountFen(Number(p.amount)))) ||
+            await tx.walletTransaction.findFirst({where: {sourceType: 'ORDER_REFUND', sourceId: orderId}})) {
+            throw new ConflictException('扣款、收益或冲正流水不一致，请先核查钱包');
+        }
+        const usages = await tx.memberBalanceLotUsage.findMany({
+            where: {sourceType: 'ORDER_PAYMENT', sourceId: {in: order.payments.map(p => p.id)}},
+            include: {lot: {select: {userId: true}}},
+        });
+        if (usages.some(u => u.userId !== memberId || u.lot.userId !== memberId || u.status !== 'CONSUMED') ||
+            order.payments.some(p => usages.filter(u => u.sourceId === p.id).reduce((n,u) =>
+                n + this.toAmountFen(Number(u.principalAmount)) + this.toAmountFen(Number(u.bonusAmount)), 0) > this.toAmountFen(Number(p.amount)))) {
+            throw new ConflictException('储值消费批次异常，无法安全退回');
+        }
+        const now = new Date();
+        const refundNo = 'SV-DUP-' + orderId;
+        const reason = '储值重复派单 · 退 ' + order.autoSerial + ' · 保留 ' + keep.autoSerial + ' · ' + note;
+        const line = reason + ' · 退回 ¥' + (cents/100).toFixed(2) + ' · 服务者收益冲减 ¥' + (input.service/100).toFixed(2)
+            + ' · 操作人 #' + operatorId + ' · ' + refundNo + ' · ' + now.toISOString();
+        const audit = {...input, memberId, refundNo, correctedAt: now.toISOString(),
+            payments: order.payments.map(p => p.id), debits: deposits.map(d => d.id), earnings: earnings.map(e => e.id)};
+        await tx.orderRefund.create({data: {
+            orderId, refundNo, channel: 'BALANCE', status: 'SUCCESS', refundType: 'FULL', currency: 'CNY',
+            amount: cents/100, remainingAmount: 0, reason: reason.slice(0,128), raw: audit, operatorId, refundedAt: now,
+            paymentId: order.payments.length === 1 ? order.payments[0].id : null,
+        }});
+        const credit = await this.wallet.creditAvailableBalance({
+            userId: memberId, amount: cents/100, bizType: WalletBizType.REFUND_REVERSAL, sourceType: 'ORDER_REFUND',
+            sourceId: orderId, orderId, remark: line,
+        }, tx);
+        for (const p of order.payments) await this.reverseMemberBalanceLotsTx(tx, p.id, Number(p.amount));
+        await this.reverseFullRefundTx(tx, order, operatorId, now, reason);
+        await this.rollbackOrderMemberBenefitsTx(tx, order, cents/100);
+        await this.rebuildPerformanceAndFinanceByOrderId({tx, orderId});
+        const after = await rows();
+        if (!after.some(e => e.id === credit.id && e.userId === memberId && signed(e) === cents && e.status === 'AVAILABLE') ||
+            earnings.some(e => !after.some(a => a.id === e.id && a.status === 'REVERSED') ||
+                (e.status === 'AVAILABLE' && !after.some(a => a.reversalOfTxId === e.id && a.userId === e.userId && signed(a) === -signed(e))))) {
+            throw new ConflictException('会员退回或收益冲正校验未通过，已撤销本次操作');
+        }
+        const related = after.filter(e => e.id !== credit.id && (deposits.some(d => d.id === e.id) ||
+            earnings.some(a => a.id === e.id || (e.sourceType === 'WALLET_HOLD_RELEASE' && a.id === e.sourceId)) ||
+            !before.some(b => b.id === e.id && b.status === e.status)));
+        for (const e of related) await tx.walletTransaction.update({
+            where: {id:e.id}, data: {remark: [e.remark,line].filter(Boolean).join('\n')},
+        });
+        const summary = reason + ' · 退回 ¥' + (cents/100).toFixed(2) + ' · 冲减收益 ¥' + (input.service/100).toFixed(2);
+        const detail = {...audit, creditId:credit.id, walletIds:related.map(e=>e.id)};
+        for (const id of [orderId,keepOrderId]) {
+            await this.logOrderAction(operatorId,id,id===orderId?'STORED_DUPLICATE_REFUND':'STORED_DUPLICATE_KEEP',detail,tx,summary);
+            await tx.userLog.create({data: {userId:operatorId,targetType:'STORED_VALUE',targetId:id,
+                action:'STORED_VALUE_CHECK',remark:summary,newData:detail}});
+        }
+        return {refundNo, orderId, keepOrderId, cents, creditId: credit.id};
+    }
+
     async refundOrder(
         orderId: number,
         operatorId: number,
@@ -6241,15 +6346,16 @@ export class OrdersService {
             : [];
         const heldReservedAmount = isHeldReservedBalanceOrder ? this.toAmount2(Number(reservation?.reservedAmount || 0)) : 0;
         // 人工小时单的 latestPayment 可能只记录首款，补收另存于 OrderReceipt。
-        const manualHourly = !order.customerUserId && !order.isGifted && !isReservedBalanceOrder
-            && this.getBillingModeFromOrder(order) === BillingMode.HOURLY
-            && ['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL'].includes(latestPaymentChannel);
+        const hourlyPaid = manualHourlyPaid(orderWithPayment);
+        if (hourlyPaid !== null && (order.payments || []).some(p => p.status === 'SUCCESS')) {
+            throw new ConflictException('订单同时存在储值支付，请核实支付渠道');
+        }
         const paidTotalForRefund = isHeldReservedBalanceOrder
             ? heldReservedAmount
             : isReservedBalanceOrder
               ? reservedBalancePayments.reduce((sum: number, item: any) => sum + Number(item.amount || 0), 0)
-              : manualHourly && Number(order.paidAmount) > 0
-                ? Number(order.paidAmount)
+              : hourlyPaid !== null
+                ? hourlyPaid / 100
                 : Number((orderWithPayment as any)?.latestPayment?.amount ?? order.paidAmount ?? order.receivableAmount ?? order.finalPayableAmount ?? 0);
         const latestPaymentAmountFen = this.toAmountFen(paidTotalForRefund);
         if ((shouldAutoRefund || shouldRefundBalance || isHeldReservedBalanceOrder) && latestPaymentAmountFen <= 0) {
@@ -6362,13 +6468,25 @@ export class OrdersService {
 
         await this.prisma.$transaction(async (tx) => {
             // Serialize ordinary manual refunds with reconciliation corrections.
-            if (!tournamentEntry && ['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL'].includes(latestPaymentChannel)) {
+            if (order.status === 'ARCHIVED') {
+                await tx.$queryRawUnsafe('SELECT id FROM `Order` WHERE id = ? FOR UPDATE', orderId);
+                await checkPoolSource(tx, orderId);
+            }
+            if (!tournamentEntry && ['BALANCE', 'MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL'].includes(latestPaymentChannel)) {
                 await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${orderId} FOR UPDATE`;
-                const locked = await tx.order.findUnique({where: {id: orderId}, select: {paidAmount: true, status: true}});
+                const locked = await tx.order.findUnique({where: {id: orderId}, select: {paidAmount: true, status: true, latestPaymentId: true, customerUserId: true, balanceCapturedAmount: true}});
+                if (hourlyPaid !== null) {
+                    const receipts = await tx.orderReceipt.findMany({
+                        where: {orderId, kind: {in: ['INITIAL', 'SUPPLEMENT']}}, select: {kind: true, amount: true},
+                    });
+                    if (receiptConflict(receipts, hourlyPaid)) throw new ConflictException('累计实付与首款、补收记录不符，请先核查');
+                }
                 const current = await tx.orderRefund.aggregate({
                     where: {orderId, status: {in: ['SUCCESS', 'MANUAL_REQUIRED']}}, _sum: {amount: true},
                 });
-                if (!locked || locked.status !== order.status || Number(locked.paidAmount) !== Number(order.paidAmount)
+                if (!locked || locked.status !== order.status || locked.latestPaymentId !== orderWithPayment.latestPaymentId
+                    || locked.customerUserId !== order.customerUserId || String(locked.balanceCapturedAmount) !== String(order.balanceCapturedAmount)
+                    || Number(locked.paidAmount) !== Number(order.paidAmount)
                     || this.toAmount2(Number(current._sum.amount || 0)) !== previouslyRefundedAmount) {
                     throw new ConflictException('订单或退款金额已变化，请刷新后重试');
                 }
@@ -7603,6 +7721,8 @@ export class OrdersService {
 
         const confirmedAt = new Date();
         const updated = await this.prisma.$transaction(async (tx) => {
+            await tx.$queryRawUnsafe('SELECT id FROM `Order` WHERE id = ? FOR UPDATE', existing.orderId);
+            await checkPoolSource(tx, existing.orderId);
             const result = await tx.orderRefund.updateMany({
                 where: {id: refundId, status: 'MANUAL_REQUIRED'},
                 data: {
@@ -8498,6 +8618,7 @@ export class OrdersService {
                 balanceReservedAmount: true,
                 balanceCapturedAmount: true,
                 balancePendingSupplementAmount: true,
+                latestPayment: {select: {channel: true, amount: true}},
                 refunds: {
                     where: {status: {in: ['SUCCESS', 'MANUAL_REQUIRED']}},
                     select: {amount: true, refundType: true, staffLiable: true, liableUserIds: true},
@@ -10203,7 +10324,7 @@ export class OrdersService {
                       : explicitSettlementBaseAmount ?? this.toDecimal2(this.getSettlementBaseAmountFromOrder(order));
 
             if (explicitSettlementBaseAmount !== null && this.getBillingModeFromOrder(order) === BillingMode.HOURLY
-                && !order.customerUserId && order.isGifted !== true
+                && (!order.customerUserId || manualHourlyPaid(order) !== null) && order.isGifted !== true
                 && explicitSettlementBaseAmount > Math.max(this.getSettlementBaseAmountFromOrder(order), refundAdjustedSettlementBaseAmount)) {
                 throw new BadRequestException(`手动结算金额不能超过当前结算基数或剩余实收中的较高金额`);
             }
@@ -10852,6 +10973,7 @@ export class OrdersService {
     private async applyPaidAmountUpdateInTx(tx: any, order: any, paidAmount: number, operatorId: number, remark?: string, confirmPaid?: any) {
         // 不使用调用前的快照判断差额，锁定后读取最新累计实收，防止并发重复补收。
         await tx.$queryRawUnsafe('SELECT id FROM `Order` WHERE id = ? FOR UPDATE', order.id);
+        if (order.status === 'ARCHIVED') await checkPoolSource(tx, order.id);
         const locked = await tx.order.findUnique({where: {id: order.id}});
         if (!locked) throw new NotFoundException('订单不存在');
         order = {...order, ...locked};
