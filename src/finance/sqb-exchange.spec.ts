@@ -302,4 +302,80 @@ describe('replacement order checks', () => {
     expect((await card()).confirmable).toBe(false);
     await expect(c.confirmGroup(actor, body)).rejects.toThrow();
   });
+  it.each([false, true])(
+    'loads a stored original payment from another month and retains both trading days (refund posted %s)',
+    async (posted) => {
+      const f = setup(posted);
+      const before = '2026-11-24';
+      f.refund.order.paymentTime = new Date(before + 'T03:52:17+08:00');
+      f.refund.refundedAt = new Date(before + 'T04:15:00+08:00');
+      f.receipts[0].time = before + ' 03:52:17';
+      if (posted) f.receipts[2].time = before + ' 04:15:00';
+      f.lines[0].day = before;
+      f.lines[0].time = before + ' 03:59:40';
+      f.db.sqbStatementLine.findMany = async ({ where }) =>
+        f.lines.filter((l) =>
+          where.cents ? l.cents < 0 : l.day === where.day,
+        );
+      f.db.sqbReview.findMany = async ({ where }) =>
+        f.reviews.filter((r) => r.day === where.day);
+      f.db.sqbFollowUp.findMany = async ({ where }) =>
+        f.events.filter(
+          (e) =>
+            where.action.in?.includes(e.action) &&
+            where.OR.some(
+              (d) => d.day === e.day || (d.paidDay && d.paidDay === e.paidDay),
+            ),
+        );
+      expect(await f.card()).toMatchObject({
+        confirmable: true,
+        exchange: { payment: { day: before, refs: ['old-flow'] } },
+      });
+      const body = await f.input();
+      await f.c.confirmGroup(actor, body);
+      expect(f.reviews.find((r) => r.lineKey === 'old-flow').day).toBe(before);
+      expect(f.reviews.find((r) => r.lineKey === 'extra').day).toBe(day);
+      expect(await f.c.list({ day })).toMatchObject({
+        difference: -38800,
+        exchangeAdjustment: 38800,
+        remainingDifference: 0,
+        gross: 20000,
+      });
+      expect(await f.c.list({ day: before })).toMatchObject({
+        difference: posted ? 38800 : 0,
+        exchangeAdjustment: posted ? -38800 : 0,
+        remainingDifference: 0,
+        gross: 38800,
+      });
+      await expect(f.c.confirmGroup(actor, body)).rejects.toThrow();
+      f.lines[0].refs = ['changed'];
+      expect(await f.c.list({ day })).toMatchObject({
+        exchangeAdjustment: 0,
+        remainingDifference: -38800,
+      });
+      if (posted)
+        expect(await f.c.list({ day: before })).toMatchObject({
+          exchangeAdjustment: 0,
+          remainingDifference: 38800,
+        });
+    },
+  );
+
+  it('can apply a same-value stored order without inventing a top-up', async () => {
+    const f = setup();
+    f.lines.pop();
+    f.receipts[1].cents = 38800;
+    f.target.paidAmount = 388;
+    const card = await f.card();
+    expect(card.bills).toHaveLength(0);
+    expect(card.confirmable).toBe(true);
+    const body = await f.input();
+    await expect(f.c.confirmGroup(actor, body)).rejects.toThrow();
+    await f.c.confirmGroup(actor, { ...body, references: [] });
+    expect(await f.c.list({ day })).toMatchObject({
+      count: 1,
+      gross: 38800,
+      remainingDifference: 0,
+    });
+  });
 });

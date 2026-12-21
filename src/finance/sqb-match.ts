@@ -38,6 +38,13 @@ export function matchBills(
     duplicateAdjustment?: number;
     exchangeAdjustment?: number;
     exchangeSerial?: string;
+    exchangeLink?: {
+      originalDay: string;
+      originalReference: string;
+      newDay: string;
+      newSerial: string;
+      extraReference?: string;
+    };
     exchangeStale?: boolean;
     candidates?: (Receipt & { delay: number; shared: boolean })[];
     candidateCount?: number;

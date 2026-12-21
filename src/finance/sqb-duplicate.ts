@@ -32,12 +32,18 @@ export function requireReviewer(user: Reviewer) {
   if (!canCorrect(user))
     throw new ForbiddenException('需要同时拥有财务管理和订单退款权限');
 }
-export type Case = { day: string; caseId: string; version: number };
+export type Case = {
+  day: string;
+  caseId: string;
+  version: number;
+  peerId?: string;
+};
 export type Correction = Case & {
   token: string;
   receiptId: string;
   note: string;
   confirmed: boolean;
+  evidenceConfirmed?: boolean;
 };
 const cents = (n: unknown) => Math.round(Number(n) * 100);
 const manual = new Set(['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL']);
@@ -101,41 +107,82 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
   const same = equal.filter(
     (r) => byId.get(r.receipt.orderId)?.customerGameId?.trim() === game,
   );
-  if (same.length !== 2) return;
-  const other = same.find((r) => r !== source);
+  const peers = same.filter(
+    (r) => r !== source && r.receipt.orderId !== source.receipt.orderId,
+  );
+  if (!peers.length) return;
+  const other = input.peerId
+    ? peers.find((r) => r.receipt.id === input.peerId)
+    : peers.length === 1
+      ? peers[0]
+      : undefined;
+  if (!other)
+    throw new ConflictException(
+      '有多笔同额记录，请从排查分析中选择对应的两张订单',
+    );
   if (
-    !other ||
     other.decision ||
-    other.status !== 'offset' ||
-    !other.bill?.refs?.[0] ||
-    other.bill.day !== day ||
-    other.bill.cents !== amount ||
-    other.receipt.orderId === source.receipt.orderId
+    !['offset', 'ambiguous', 'systemOnly'].includes(other.status)
   )
-    return;
-  const bill = other.bill;
+    throw new ConflictException('关联订单已有核验或独立付款依据，不能合并退单');
+  const selected = [source, other];
+  const free = rows.filter(
+    (r) => r.bill?.cents === amount && !r.receipt && !r.decision,
+  );
+  const bill =
+    other.bill ||
+    (free.length === 1 &&
+    free[0].status === 'billOnly' &&
+    !free[0].candidates?.length
+      ? free[0].bill
+      : undefined);
   if (
+    !bill?.refs?.[0] ||
+    bill.day !== day ||
+    bill.cents !== amount ||
     rows.some(
       (r) =>
-        r !== other &&
         r.bill &&
+        r.bill !== bill &&
         (r.bill.refs.some((ref) => bill.refs.includes(ref)) ||
           (r.bill.cents === amount && !r.receipt && !r.decision)),
     )
   )
-    return;
-  const pair = same
+    throw new ConflictException(
+      '未找到唯一可用的同额收款流水，请先核实付款凭证和其他候选',
+    );
+  if (
+    (other.status === 'ambiguous' || !other.bill) &&
+    rows.some(
+      (r) =>
+        !selected.includes(r) &&
+        r.receipt?.cents === amount &&
+        !r.decision &&
+        ['systemOnly', 'ambiguous'].includes(r.status),
+    )
+  )
+    throw new ConflictException(
+      '这笔流水还有其他同额订单待核查，请先排除其他候选',
+    );
+  const pair = selected
     .map((r) => ({ receipt: r.receipt, order: byId.get(r.receipt.orderId) }))
     .sort(
       (a, b) =>
         +a.order.createdAt - +b.order.createdAt || a.order.id - b.order.id,
     );
-  const [first, later] = pair;
-  if (
-    later.receipt.kind !== 'INITIAL' ||
-    first.order.projectId !== later.order.projectId
-  )
-    return;
+  const supplements = pair.filter((p) => p.receipt.kind === 'SUPPLEMENT');
+  const crossProject = pair[0].order.projectId !== pair[1].order.projectId;
+  if (supplements.length > 1 || (crossProject && !supplements.length))
+    throw new ConflictException(
+      '仅支持同项目的两笔首款，或一笔小时单补款和一笔独立派单',
+    );
+  const warning = [
+    crossProject && '两单项目不同，请确认后派订单就是原小时单的超时部分。',
+    other.status === 'ambiguous' && '时间匹配有歧义，请核实唯一付款凭证。',
+    !other.bill && '付款时间未能自动匹配，请核实收款人及对应订单。',
+  ]
+    .filter(Boolean)
+    .join('');
   const snapshots = await db.orderReceipt.findMany({
     where: { orderId: { in: pair.map((p) => p.order.id) } },
   });
@@ -149,8 +196,18 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
       o.isTestPayment ||
       o.customerUserId ||
       o.refunds.length ||
-      (o.orderSource && o.orderSource !== 'CUSTOMER_SERVICE_MANUAL') ||
-      !['COMPLETED', 'ARCHIVED'].includes(o.status) ||
+      (o.orderSource &&
+        o.orderSource !== 'CUSTOMER_SERVICE_MANUAL' &&
+        (!o.payments.length ||
+          [
+            'MINIAPP_SELF_SERVICE',
+            'TUTU_PLATFORM',
+            'THIRD_PARTY_TRANSFER',
+            'OFFICIAL_ACCOUNT',
+            'STORE_PENDING_SETTLEMENT',
+            'LIVE_LUCKY_BAG_GIFT',
+          ].includes(o.orderSource))) ||
+      !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(o.status) ||
       o.balanceSettlementMode === 'RESERVE_CAPTURE' ||
       o.payments.length > 1 ||
       (o.latestPaymentId && !o.payments.length) ||
@@ -165,7 +222,14 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
           p.clientSn,
       )
     )
-      return;
+      throw new ConflictException(
+        o.autoSerial +
+          (o.refunds.length
+            ? ' 已有退款记录，不能重复处理'
+            : !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(o.status)
+              ? ' 尚未完成或处于售后，暂不能冲减'
+              : ' 的收款渠道或状态不符合人工退单条件，请检查是否为普通人工订单'),
+      );
     const parts = snapshots.filter((s) => s.orderId === o.id);
     if (
       parts.some((s) => !manual.has(s.channel) || cents(s.amount) <= 0) ||
@@ -174,24 +238,30 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
           cents(o.paidAmount) ||
           !parts.some((s) => s.receiptKey === r.id && s.kind === r.kind)))
     )
-      return;
+      throw new ConflictException(
+        o.autoSerial + ' 收款快照与订单实收不一致，请核实首款和补款',
+      );
     if (r.kind === 'SUPPLEMENT') {
       if (
         cents(o.paidAmount) <= amount ||
         !parts.some((s) => s.kind === 'INITIAL') ||
         ((o.projectSnapshot as { billingMode?: string })?.billingMode ||
-          o.project.billingMode) !== 'HOURLY'
+          o.project?.billingMode) !== 'HOURLY'
       )
-        return;
+        throw new ConflictException(
+          o.autoSerial + ' 缺少有效的小时单首款或补款凭证',
+        );
     } else if (
       r.kind !== 'INITIAL' ||
       cents(o.paidAmount) !== amount ||
       parts.length > 1
     )
-      return;
+      throw new ConflictException(
+        o.autoSerial + ' 无法按此金额退整单，请核实实收和补款',
+      );
   }
   const caseIds = [
-    ...same.map((r) => identity(day, r)),
+    ...selected.map((r) => identity(day, r)),
     day + ':B:' + bill.key,
   ];
   const events = await db.sqbFollowUp.findMany({
@@ -208,13 +278,14 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
     events.some((e) => e.action !== 'investigate') ||
     (events.find((e) => e.caseId === caseId)?.version || 0) !== version
   )
-    return;
+    throw new ConflictException('已登记补收或跟进版本发生变化，请刷新核查');
   await verifyMergeOrders(
     db,
     pair.map((p) => p.receipt),
   );
   const options = pair.map(({ receipt: r, order: o }) => ({
     ...r,
+    project: (o.projectSnapshot as { name?: string })?.name,
     remaining: cents(o.paidAmount) - amount,
     createdAt: o.createdAt.toISOString(),
   }));
@@ -230,6 +301,9 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
           p.order.projectId,
           p.order.customerGameId,
         ]),
+        other.receipt.id,
+        other.status,
+        warning,
         bill.key,
         bill.refs,
         bill.time,
@@ -237,7 +311,7 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
       ]),
     )
     .digest('hex');
-  return { token, bill, options, source };
+  return { token, bill, options, source, warning };
 }
 
 export async function correctPair(
@@ -256,6 +330,8 @@ export async function correctPair(
   const pair = await duplicatePair(tx, rows, input);
   if (!pair || pair.token !== input.token)
     throw new ConflictException('匹配依据或跟进记录已变化，请重新核查');
+  if (pair.warning && input.evidenceConfirmed !== true)
+    throw new BadRequestException('请确认两单为同一次服务并核对唯一付款流水');
   const { bill, options, source } = pair;
   const target = options.find((r) => r.id === input.receiptId);
   if (!target) throw new BadRequestException('只能退本组中的一笔同额记录');
@@ -326,7 +402,13 @@ export async function correctPair(
       note: reason,
       operatorId,
       snapshot: JSON.parse(
-        JSON.stringify({ members, kind: 'duplicateVoid', refundNo }),
+        JSON.stringify({
+          members,
+          kind: 'duplicateVoid',
+          refundNo,
+          warning: pair.warning,
+          evidenceConfirmed: input.evidenceConfirmed === true,
+        }),
       ),
     },
   });

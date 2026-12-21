@@ -391,4 +391,53 @@ describe('duplicate dispatch corrections', () => {
       expected: { count: 1, gross: 39500, refund: 0 },
     });
   });
+  it('pairs the selected overtime dispatch with a supplement across project IDs after evidence confirmation', async () => {
+    const f = await fixture();
+    f.orders[1].projectId = 9;
+    f.orders[1].status = 'REVIEWED';
+    const choice = { ...f.body, peerId: f.initial.id };
+    const pair = await duplicatePair(f.db, f.rows, choice);
+    expect(pair.warning).toContain('项目不同');
+    const body = { ...choice, token: pair.token };
+    await expect(
+      correctPair(f.db, f.service, user, body, f.rows),
+    ).rejects.toThrow('同一次服务');
+    expect(f.decisions).toHaveLength(0);
+    await correctPair(
+      f.db,
+      f.service,
+      user,
+      { ...body, evidenceConfirmed: true },
+      f.rows,
+    );
+    expect(f.decisions[0]).toMatchObject({
+      receiptId: f.supplement.id,
+      lineKey: f.bill.key,
+    });
+    expect(f.orders[1].status).toBe('REFUNDED');
+    expect(f.orders[0].status).toBe('COMPLETED');
+  });
+  it('rechecks candidate selection and explains blocked pairs without writing', async () => {
+    const f = await fixture();
+    const api = new SqbController(f.db, {} as any, f.service);
+    jest.spyOn(api as any, 'checked').mockResolvedValue(f.rows);
+    const preview = async (peerId: string) =>
+      api.duplicateOptions({ user }, { ...f.body, peerId });
+    expect((await preview('ORDER:9')).block).toContain('选择');
+    f.orders[1].refunds.push({ id: 6 });
+    expect((await preview(f.initial.id)).block).toContain('退款');
+    expect(f.decisions).toHaveLength(0);
+  });
+  it('can link an isolated unassigned payment outside the time window only after manual confirmation', async () => {
+    const f = await fixture();
+    const rows = [
+      ...f.pair.map((receipt) => ({ status: 'systemOnly', receipt })),
+      { bill: f.bill, status: 'billOnly' },
+    ];
+    const pair = await duplicatePair(f.db, rows, f.body);
+    expect(pair.warning).toContain('付款时间');
+    const body = { ...f.body, token: pair.token, evidenceConfirmed: true };
+    await correctPair(f.db, f.service, user, body, rows);
+    expect(f.corrections).toHaveLength(1);
+  });
 });

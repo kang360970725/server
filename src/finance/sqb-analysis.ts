@@ -56,6 +56,7 @@ export function analyse(
   locked = new Set<string>(),
   dispatches = new Map<number, string>(),
   sources: ExchangeSource[] = [],
+  history: Row[] = [],
 ) {
   const meta = new Map(metadata.map((o) => [o.id, o]));
   const customer = (r: Receipt) => {
@@ -124,11 +125,26 @@ export function analyse(
       ...bs.map((bill) => identity(day, { status: '', bill })),
     ];
     if (exchange) {
-      members.push(identity(day, { status: '', receipt: exchange.refund }));
+      members.push(
+        identity(exchange.refund.time.slice(0, 10), {
+          status: '',
+          receipt: exchange.refund,
+        }),
+      );
       if (exchange.original)
-        members.push(identity(day, { status: '', receipt: exchange.original }));
+        members.push(
+          identity(exchange.original.time.slice(0, 10), {
+            status: '',
+            receipt: exchange.original,
+          }),
+        );
       if (exchange.payment)
-        members.push(identity(day, { status: '', bill: exchange.payment }));
+        members.push(
+          identity(exchange.payment.day, {
+            status: '',
+            bill: exchange.payment,
+          }),
+        );
     }
     const blocked = members.some((id) => locked.has(id));
     const id = createHash('sha256')
@@ -147,6 +163,8 @@ export function analyse(
                 exchange.refund.exchangeVersion,
                 exchange.refund.id,
                 exchange.included,
+                exchange.priorRefundDay,
+                exchange.payment?.day,
                 exchange.payment?.key,
                 exchange.original?.id,
                 exchange.alreadyReviewed,
@@ -175,14 +193,22 @@ export function analyse(
       conflict: false,
     });
   };
-  const replacements = exchangeLeads(day, rows, meta, sources, orders, bills);
+  const replacements = exchangeLeads(
+    day,
+    rows,
+    meta,
+    sources,
+    orders,
+    bills,
+    history,
+  );
   for (const { order, bill, exchange } of replacements) {
     add(
       'exchange',
       [order],
-      [bill],
+      bill ? [bill] : [],
       exchange.evidence,
-      exchange.block || '核实原单未退回客户、已转至新单，并核对两次收款凭证。',
+      exchange.block || '核实原单未退回客户、已转至新单，并核对付款凭证。',
       exchange.block ? 3 : 0,
       [],
       [],
@@ -370,7 +396,7 @@ export function analyse(
       near.length &&
       gap(near[0], r) <= 90 &&
       !replacements.some(
-        (x) => x.order.id === r.id && x.bill.key === near[0].key,
+        (x) => x.order.id === r.id && x.bill?.key === near[0].key,
       )
     )
       add(

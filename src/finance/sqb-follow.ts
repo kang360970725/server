@@ -77,6 +77,7 @@ export function reviewedRows(
     refundType: string;
     order: { status: string };
   }[] = [],
+  linked: Row[] = [],
 ) {
   const verified = events.filter((e) => e.action === 'verified');
   for (const r of rows) {
@@ -103,8 +104,9 @@ export function reviewedRows(
       members: Row[];
       kind: string;
     };
+    const all = exchange ? [...rows, ...linked] : rows;
     const group = members.map((m) =>
-      rows.find((r) => r.decision && identity(e.day, r) === identity(e.day, m)),
+      all.find((r) => r.decision && identity(e.day, r) === identity(e.day, m)),
     );
     // A duplicate adjustment is valid only while both reviewed receipts,
     // the exact payment and the committed non-cash reversal still agree.
@@ -150,7 +152,7 @@ export function reviewedRows(
     const adjustment =
       duplicate && validCorrection
         ? removed.receipt.cents
-        : exchange && !exchange.included
+        : exchange && !exchange.included && !exchange.priorRefundDay
           ? -exchange.refund.cents
           : 0;
     const source =
@@ -165,12 +167,29 @@ export function reviewedRows(
           ...members.flatMap((r) => (r.bill ? [r.bill] : [])),
         ) &&
         source.refund.exchangeVersion === exchange.refund.exchangeVersion &&
-        rows.some((r) => r.receipt?.id === exchange.refund.id) ===
-          exchange.included &&
-        rows.some(
+        all.some((r) => r.receipt?.id === exchange.refund.id) ===
+          !!(exchange.included || exchange.priorRefundDay) &&
+        group.every(
+          (r, i) =>
+            !!r &&
+            (members[i].receipt
+              ? r.receipt?.time === members[i].receipt.time &&
+                r.receipt.cents === members[i].receipt.cents
+              : !r.receipt) &&
+            (members[i].bill
+              ? r.bill?.key === members[i].bill.key &&
+                r.bill.refs[0] === members[i].bill.refs[0] &&
+                r.bill.cents === members[i].bill.cents &&
+                r.bill.day === members[i].bill.day
+              : !r.bill),
+        ) &&
+        all.some(
           (r) =>
             r.decision &&
             r.bill?.key === exchange.payment?.key &&
+            r.bill?.refs[0] === exchange.payment?.refs[0] &&
+            r.bill.day === exchange.payment.day &&
+            r.receipt?.time === exchange.original?.time &&
             r.receipt?.orderId === exchange.refund.orderId &&
             r.receipt.cents === -exchange.refund.cents &&
             delta(r) === 0,
@@ -191,9 +210,28 @@ export function reviewedRows(
       group.reduce((n, r) => n + delta(r), 0) + adjustment === 0
     ) {
       if (duplicate) removed.duplicateAdjustment = adjustment;
-      if (exchange) group[0].exchangeAdjustment = adjustment;
+      if (exchange) {
+        group[0].exchangeAdjustment = exchange.included
+          ? 0
+          : -exchange.refund.cents;
+        if (exchange.priorRefundDay)
+          group.find(
+            (r) => r.receipt?.id === exchange.refund.id,
+          ).exchangeAdjustment = exchange.refund.cents;
+      }
       for (const r of group) {
-        if (exchange) r.exchangeSerial = exchange.refund.serial;
+        if (exchange) {
+          r.exchangeSerial = exchange.refund.serial;
+          r.exchangeLink = {
+            originalDay: exchange.payment.day,
+            originalReference: exchange.payment.refs[0],
+            newDay: e.day,
+            newSerial: group[0].receipt.serial,
+            extraReference: group.find(
+              (item) => item.bill && item.bill.key !== exchange.payment.key,
+            )?.bill?.refs[0],
+          };
+        }
         r.status = 'grouped';
         r.groupId = e.caseId;
         r.groupKind = kind;

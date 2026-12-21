@@ -271,4 +271,37 @@ describe('scheduled statements', () => {
     await c.scheduledSync();
     expect(worker.getStatement).not.toHaveBeenCalled();
   });
+  it('catches up after a restart and does not scan more than once per elapsed slot', async () => {
+    const { c, db } = setup();
+    process.env.SQB_SYNC_MODE = 'import';
+    process.env.SQB_SYNC_FROM = '2026-12-18';
+    const collect = jest
+      .spyOn(c as any, 'collect')
+      .mockResolvedValue({ mode: 'import', added: 3 });
+    jest.setSystemTime(new Date('2026-12-20T09:00:00+08:00'));
+    await c.onSyncStartup();
+    expect(collect.mock.calls).toEqual([['2026-12-18', 0]]);
+    jest.setSystemTime(new Date('2026-12-20T17:00:00+08:00'));
+    await c.catchUpSync();
+    await c.catchUpSync();
+    await c.scheduledSync();
+    expect(collect.mock.calls.slice(1)).toEqual([
+      ['2026-12-19', 0],
+      ['2026-12-18', 0],
+    ]);
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  it('explains manual-only mode, never promotes preview, skips existing daily records after restart', async () => {
+    const { c, db } = setup();
+    expect((await c.list({ day })).syncHint).toMatch(/preview|试算/);
+    process.env.SQB_SYNC_MODE = 'import';
+    expect((await c.list({ day })).syncHint).toContain('SQB_SYNC_FROM');
+    await c.onSyncStartup();
+    process.env.SQB_SYNC_FROM = ' 2026-12-18 ';
+    db.financeDailyReceipt.findFirst.mockResolvedValue({ day });
+    await c.onSyncStartup();
+    expect((await c.list({ day })).syncAttempt.message).toContain('跳过');
+    expect(worker.getStatement).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
 });

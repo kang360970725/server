@@ -6060,7 +6060,7 @@ export class OrdersService {
         });
         const remaining = Math.round(Number(order?.paidAmount) * 100) - cents;
         if (!order?.isPaid || order.isGifted || order.customerUserId || order.refunds.length ||
-            !['COMPLETED', 'ARCHIVED'].includes(order.status) || order.balanceSettlementMode === 'RESERVE_CAPTURE' ||
+            !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(order.status) || order.balanceSettlementMode === 'RESERVE_CAPTURE' ||
             !Number.isSafeInteger(cents) || cents <= 0 || orderId === keepOrderId ||
             (partial ? remaining <= 0 || this.getBillingModeFromOrder(order) !== BillingMode.HOURLY : remaining !== 0) ||
             await tx.liveTournamentEntry.findFirst({where: {orderId}})) {

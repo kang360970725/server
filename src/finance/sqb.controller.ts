@@ -34,9 +34,16 @@ import {
 import { reconcileSaved, previousUnpaid } from './sqb-reconcile';
 import { firstDispatches } from './sqb-offset';
 import { contextOrders, explainTrial } from './sqb-trial';
-import { Cron } from '@nestjs/schedule';
+import { Cron, Interval, Timeout } from '@nestjs/schedule';
 import { Logger } from '@nestjs/common';
-import { syncMode, syncCron, syncSchedule, getStatement } from './sqb-worker';
+import {
+  syncMode,
+  syncCron,
+  syncSchedule,
+  getStatement,
+  dueSlot,
+  syncHint,
+} from './sqb-worker';
 import {
   Controller,
   Post,
@@ -119,32 +126,68 @@ export class SqbController {
     );
   }
 
+  private lastSlot = '';
+  private lastAttempt?: { at: string; day: string; message: string };
+
+  // A suspended or newly deployed instance may miss the exact cron minute.
+  // Do not start another download on every heartbeat or enable writes in preview.
+  @Timeout(20000)
+  async onSyncStartup() {
+    await this.catchUpSync();
+  }
+
+  @Interval(5 * 60000)
+  async catchUpSync() {
+    if (syncMode() !== 'import' || !syncSchedule().from) return;
+    const slot = dueSlot(new Date());
+    if (this.lastSlot !== slot.key) await this.scheduledSync();
+  }
+
   @Cron(syncCron, { timeZone: 'Asia/Shanghai' })
   async scheduledSync() {
     const now = new Date();
     const { from: first } = syncSchedule();
-    if (!first || this.syncing) return;
-    for (let offset = 1; offset <= 7; offset++) {
+    const slot = dueSlot(now);
+    if (!first || this.syncing || this.lastSlot === slot.key) return;
+    this.lastSlot = slot.key;
+    let issue = false;
+    const report = (day: string, message: string, failed = false) => {
+      if (!issue)
+        this.lastAttempt = { at: new Date().toISOString(), day, message };
+      if (failed) issue = true;
+      if (failed) Logger.warn(day + ' ' + message, 'SQB');
+      else Logger.log(day + ' ' + message, 'SQB');
+    };
+    for (let offset = slot.offset; offset <= 7; offset++) {
       const day = shanghaiReceiptDay(new Date(+now - offset * 86400000));
       if (day < first) break;
       try {
         const result = await this.collect(day, 0);
-        Logger.log(
-          JSON.stringify({
+        if (offset === slot.offset || result.added)
+          report(
             day,
-            mode: result.mode,
-            added: result.added,
-            difference: result.trial?.difference,
-          }),
-          'SQB',
-        );
+            result.mode === 'preview'
+              ? '试算完成，未保存'
+              : '已保存 ' + result.added + ' 笔流水',
+          );
       } catch (error) {
-        if (error instanceof AlreadySaved) continue;
-        Logger.warn(
-          day + ' 同步未完成 ' + (error?.getStatus?.() || 'ERROR'),
-          'SQB',
+        if (error instanceof AlreadySaved) {
+          if (offset === slot.offset) report(day, '已有日账或流水，已跳过');
+          continue;
+        }
+        const status = error?.getStatus?.();
+        report(
+          day,
+          status === 502
+            ? '采集失败，请查 sqb-worker 登录与导出日志'
+            : status === 400
+              ? '账单校验失败，请核对日期、门店及导出完整性'
+              : status === 409
+                ? '已有冲突，请核查当日明细'
+                : '同步未完成，请检查 server-main 的 SQB 日志',
+          true,
         );
-        if (error?.getStatus?.() !== 409) break;
+        if (status !== 409 && status !== 400) break;
       }
     }
   }
@@ -316,7 +359,7 @@ export class SqbController {
       process.env.SQB_STORE_NO &&
       (missingStore ||
         stores.length !== 1 ||
-        stores[0] !== process.env.SQB_STORE_NO)
+        stores[0] !== process.env.SQB_STORE_NO.trim())
     )
       throw new BadRequestException('流水门店与配置不一致');
     const days = [...new Set(lines.map((b) => b.day))].sort();
@@ -497,6 +540,8 @@ export class SqbController {
       syncBlocked: !!syncBlockedReason,
       syncBlockedReason,
       syncSchedule: syncSchedule(),
+      syncHint: syncHint(),
+      syncAttempt: this.lastAttempt,
     };
     if (!data.count) return data;
     const [rows, locks] = await Promise.all([
@@ -509,8 +554,9 @@ export class SqbController {
       rows.reduce((sum, r) => sum + (r.receipt?.cents || 0), 0);
     return {
       ...data,
-      rows: rows.map((row) =>
-        locks.has(identity(day, row)) ? { ...row, mergeLocked: true } : row,
+      rows: rows.map(
+        (row): Row =>
+          locks.has(identity(day, row)) ? { ...row, mergeLocked: true } : row,
       ),
       difference,
       duplicateAdjustment: data.rows.reduce(
@@ -525,6 +571,28 @@ export class SqbController {
       previous: await previousUnpaid(this.db, day, difference, rows),
       context: openRows(rows).length ? await contextOrders(this.db, day) : [],
     };
+  }
+
+  // Match only the requested trading day. Never recursively expand bundles or
+  // add an older cash payment to the replacement day's receipts.
+  private async exchangeDay(
+    day: string,
+    transaction?: Prisma.TransactionClient,
+  ) {
+    const db = transaction ?? this.db;
+    const [lines, reviews, receipts] = await Promise.all([
+      db.sqbStatementLine.findMany({
+        where: { day },
+        orderBy: { time: 'desc' },
+      }),
+      db.sqbReview.findMany({ where: { day } }),
+      this.receipts(day, transaction),
+    ]);
+    if (!lines.length) return [];
+    return reconcileSaved(
+      db,
+      matchBills(day, lines as unknown as Bill[], receipts, reviews),
+    );
   }
 
   private async rawList(day: string, transaction?: Prisma.TransactionClient) {
@@ -581,13 +649,33 @@ export class SqbController {
       return snapshot.exchange
         ? [
             {
+              day: event.day,
+              paymentDay: snapshot.exchange.payment.day,
+              priorRefundDay: snapshot.exchange.priorRefundDay,
               refundId: snapshot.exchange.refund.id,
               targetId: snapshot.members[0]?.receipt?.orderId,
             },
           ]
         : [];
     });
-    const sources = exchanges.length ? await exchangeSources(db, day) : [];
+    const sources: Awaited<ReturnType<typeof exchangeSources>> = [];
+    const linked: Row[] = [];
+    for (const d of new Set(exchanges.map((x) => x.day))) {
+      const ids = new Set(
+        exchanges.filter((x) => x.day === d).map((x) => x.refundId),
+      );
+      sources.push(
+        ...(await exchangeSources(db, d, [...ids])).filter((s) =>
+          ids.has(s.refund.id),
+        ),
+      );
+    }
+    for (const d of new Set(
+      exchanges.flatMap((x) => [x.day, x.paymentDay, x.priorRefundDay]),
+    )) {
+      if (d && d !== day)
+        linked.push(...(await this.exchangeDay(d, transaction)));
+    }
     if (exchanges.length) {
       const targets = await db.order.findMany({
         where: { id: { in: exchanges.map((x) => x.targetId).filter(Boolean) } },
@@ -626,6 +714,7 @@ export class SqbController {
         verified,
         sources,
         corrections,
+        linked,
       ),
     };
   }
@@ -751,7 +840,32 @@ export class SqbController {
       exchangeSources(this.db, day),
     ]);
     const adjacent: Row[] = [];
-    for (const d of days) adjacent.push(...(await this.checked(d.day)));
+    const byDay = new Map<string, Row[]>();
+    for (const d of days) {
+      const other = await this.checked(d.day);
+      byDay.set(d.day, other);
+      adjacent.push(...other);
+    }
+    const possible = meta.filter((m) =>
+      rows.some(
+        (r) =>
+          r.receipt?.orderId === m.id &&
+          r.receipt.kind === 'INITIAL' &&
+          ['systemOnly', 'amount'].includes(r.status),
+      ),
+    );
+    const leads = sources.filter((s) =>
+      possible.some((m) => sameCustomer(s, m)),
+    );
+    const history: Row[] = [];
+    for (const d of new Set(
+      leads.flatMap((s) => [s.paymentDay, s.refund.time.slice(0, 10)]),
+    )) {
+      if (!d || d >= day) continue;
+      const prior = byDay.get(d) ?? (await this.exchangeDay(d));
+      history.push(...prior);
+      for (const id of await this.mergeLocks(d, prior)) locked.add(id);
+    }
     return analyse(
       day,
       rows,
@@ -759,7 +873,8 @@ export class SqbController {
       adjacent,
       locked,
       await firstDispatches(this.db, rows),
-      sources,
+      leads,
+      history,
     );
   }
 
@@ -814,8 +929,9 @@ export class SqbController {
         !exchange.original ||
         exchange.block ||
         card.orders.length !== 1 ||
-        card.bills.length !== 1 ||
-        card.orders[0].cents + exchange.refund.cents !== card.bills[0].cents)
+        card.bills.length > 1 ||
+        card.orders[0].cents + exchange.refund.cents !==
+          (card.bills[0]?.cents ?? 0))
     )
       throw new ConflictException(
         '请核实原单号、原付款流水及未退回客户的抵用凭证',
@@ -834,7 +950,7 @@ export class SqbController {
       ...card.bills.map((bill) => ({ bill, status: 'billOnly' })),
     ];
     if (exchange) {
-      if (exchange.included)
+      if (exchange.included || exchange.priorRefundDay)
         members.push({ status: 'systemOnly', receipt: exchange.refund });
       if (!exchange.alreadyReviewed)
         members.push({
@@ -843,6 +959,8 @@ export class SqbController {
           bill: exchange.payment,
         });
     }
+    const memberDay = (r: Row) =>
+      exchange ? r.bill?.day || r.receipt.time.slice(0, 10) : day;
     const reason =
       '组合核验 ' +
       id.slice(0, 10) +
@@ -854,6 +972,60 @@ export class SqbController {
         async (tx) => {
           if (exchange) {
             const source = await verifyExchangeSource(tx, day, exchange.refund);
+            const live = new Map<string, Row[]>();
+            for (const d of new Set([
+              day,
+              exchange.payment.day,
+              exchange.refund.time.slice(0, 10),
+            ])) {
+              live.set(d, await this.exchangeDay(d, tx));
+            }
+            const original = live
+              .get(exchange.payment.day)
+              .find((r) => r.receipt?.id === exchange.original.id);
+            const newOrder = live
+              .get(day)
+              .find((r) => r.receipt?.id === card.orders[0].id);
+            const supplement =
+              !!card.bills.length &&
+              live.get(day).find((r) => r.bill?.key === card.bills[0].key);
+            const refund = live
+              .get(exchange.refund.time.slice(0, 10))
+              .find((r) => r.receipt?.id === exchange.refund.id);
+            if (
+              !original ||
+              original.bill?.key !== exchange.payment.key ||
+              original.bill.refs[0] !== exchange.payment.refs[0] ||
+              original.bill.cents !== exchange.payment.cents ||
+              !['offset', 'ambiguous', 'matched', 'reviewed'].includes(
+                original.status,
+              ) ||
+              !!original.decision !== exchange.alreadyReviewed ||
+              !newOrder ||
+              newOrder.decision ||
+              !(
+                newOrder.status === 'systemOnly' ||
+                (newOrder === supplement && newOrder.status === 'amount')
+              ) ||
+              (card.bills.length &&
+                (!supplement ||
+                  supplement.bill.refs[0] !== card.bills[0].refs[0] ||
+                  supplement.bill.cents !== card.bills[0].cents ||
+                  supplement.decision ||
+                  !(
+                    supplement.status === 'billOnly' ||
+                    (supplement.status === 'amount' &&
+                      supplement.receipt?.id === card.orders[0].id)
+                  ))) ||
+              !!refund !== !!(exchange.priorRefundDay || exchange.included) ||
+              (refund &&
+                (refund.status !== 'systemOnly' ||
+                  refund.decision ||
+                  refund.receipt.cents !== exchange.refund.cents))
+            )
+              throw new ConflictException(
+                '原单、补差或退款流水已变化，请重新核对',
+              );
             const order = await tx.order.findUnique({
               where: { id: card.orders[0].orderId },
               select: {
@@ -879,7 +1051,7 @@ export class SqbController {
               exchange.alreadyReviewed &&
               !(await tx.sqbReview.findFirst({
                 where: {
-                  day,
+                  day: exchange.payment.day,
                   receiptId: { in: reviewIds(exchange.original) },
                   lineKey: exchange.payment.key,
                 },
@@ -899,9 +1071,11 @@ export class SqbController {
             where: {
               action: 'reported',
               OR: [
-                { caseId: { in: members.map((m) => identity(day, m)) } },
                 {
-                  paidDay: day,
+                  caseId: { in: members.map((m) => identity(memberDay(m), m)) },
+                },
+                {
+                  paidDay: { in: [...new Set(members.map(memberDay))] },
                   reference: {
                     in: members.flatMap((r) => r.bill?.refs || []),
                   },
@@ -913,7 +1087,7 @@ export class SqbController {
             throw new ConflictException('已进入补收核验，请刷新');
           await tx.sqbReview.createMany({
             data: members.map((r) => ({
-              day,
+              day: memberDay(r),
               receiptId: r.receipt?.id || null,
               lineKey: r.bill?.key || null,
               reason,
@@ -923,6 +1097,7 @@ export class SqbController {
           await tx.sqbFollowUp.create({
             data: {
               day,
+              paidDay: exchange?.priorRefundDay,
               // Reserve the source uniquely without inventing a cash refund.
               // A later real payout needs its own review on its actual posting day.
               caseId: exchange
@@ -944,7 +1119,10 @@ export class SqbController {
             },
           });
         },
-        { isolationLevel: 'Serializable' },
+        {
+          isolationLevel: 'Serializable',
+          ...(exchange ? { timeout: 30000 } : {}),
+        },
       );
     } catch (e) {
       if (['P2002', 'P2034'].includes(e.code))
@@ -993,14 +1171,26 @@ export class SqbController {
   async duplicateOptions(@Req() req: Actor, @Body() body: Case) {
     requireReviewer(req.user);
     validateDay(body.day);
-    const pair = await duplicatePair(
-      this.db,
-      await this.checked(body.day),
-      body,
-    );
-    return pair
-      ? { token: pair.token, options: pair.options, bill: pair.bill }
-      : {};
+    try {
+      const pair = await duplicatePair(
+        this.db,
+        await this.checked(body.day),
+        body,
+      );
+      return pair
+        ? {
+            token: pair.token,
+            options: pair.options,
+            bill: pair.bill,
+            warning: pair.warning,
+          }
+        : body.peerId
+          ? { block: '找不到符合条件的同客户同额订单，请刷新排查分析。' }
+          : {};
+    } catch (error) {
+      if (error instanceof ConflictException) return { block: error.message };
+      throw error;
+    }
   }
 
   @Post('void-duplicate')

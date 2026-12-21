@@ -52,7 +52,7 @@ describe('replacement order refund evidence', () => {
     const [s] = await exchangeSources(db, day);
     const query = db.orderRefund.findMany.mock.calls[0][0].where;
     expect(query.OR[0].refundedAt).toEqual({
-      gte: new Date('2026-12-17T00:00:00+08:00'),
+      gte: new Date('2026-09-19T00:00:00+08:00'),
       lt: new Date('2026-12-19T00:00:00+08:00'),
     });
     expect(query.status.in).toEqual(['SUCCESS', 'MANUAL_REQUIRED']);
@@ -93,6 +93,8 @@ describe('replacement order refund evidence', () => {
       originalPaymentChannel: 'MANUAL_CONFIRMED',
     };
     expect((await exchangeSources(db, day))[0].block).toContain('缺少');
+    record.reason = '存单，未退回客户';
+    expect((await exchangeSources(db, day))[0].block).toBeUndefined();
     record.reason = '换单，未退回客户';
     expect((await exchangeSources(db, day))[0].block).toBeUndefined();
     record.raw.manualRefundConfirmationRemark = '微信转账，已退回客户';

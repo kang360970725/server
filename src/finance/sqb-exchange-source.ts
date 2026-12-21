@@ -13,6 +13,7 @@ export type ExchangeSource = {
   originalIdentifier?: string;
   state: 'SUCCESS' | 'MANUAL_REQUIRED';
   channel: string;
+  paymentDay?: string;
   block?: string;
   hint?: string;
   negativeRefs?: Set<string>;
@@ -91,9 +92,9 @@ function describe(
     .join(' ');
   // Free text provides a hint only. Negated statements such as “未退回客户”
   // are not proof of a payout. A separate affirmative payout takes priority.
-  const transfer = /换单|改单|换项目|抵扣|抵用|转抵|抵新单|转新单|补差/.test(
+  const transfer = /换单|改单|存单|换项目|抵扣|抵用|转抵|抵新单|转新单|补差/.test(
     remarks.replace(
-      /(?:未|不|取消)(?:换单|改单|换项目|抵扣|抵用|转抵|抵新单|转新单|补差)/g,
+      /(?:未|不|取消)(?:换单|改单|存单|换项目|抵扣|抵用|转抵|抵新单|转新单|补差)/g,
       '',
     ),
   );
@@ -190,6 +191,10 @@ function describe(
     .digest('hex');
   return {
     negativeRefs,
+    paymentDay:
+      o.paymentTime || payment?.paidAt
+        ? shanghaiReceiptDay(o.paymentTime || payment.paidAt)
+        : undefined,
     state: r.status as ExchangeSource['state'],
     channel: r.channel,
     customerGameId: o.customerGameId?.trim() || undefined,
@@ -216,9 +221,9 @@ function describe(
   };
 }
 
-async function load(db: Reader, day: string, id?: number) {
+async function load(db: Reader, day: string, id?: number | { in: number[] }) {
   const { startAt, endAt } = receiptRange({ startDate: day, endDate: day });
-  const since = new Date(+startAt - 86400000);
+  const since = new Date(+startAt - 90 * 86400000);
   const window = { gte: since, lt: endAt };
   const refunds = await db.orderRefund.findMany({
     where: {
@@ -231,19 +236,24 @@ async function load(db: Reader, day: string, id?: number) {
     orderBy: { id: 'asc' },
   });
   if (!refunds.length) return [];
-  // Unreferenced same-amount refunds on either trading day require review.
-  // Also check linked refunds posted later, even for partial returns.
+  // Include delayed partial reversals even after a replacement is reviewed.
+  // A same-amount refund belonging to an unrelated day is not evidence.
+  const first = refunds.reduce(
+    (t, r) => Math.min(t, +(r.order.paymentTime || r.payment?.paidAt || since)),
+    +startAt - 86400000,
+  );
   const lines = await db.sqbStatementLine.findMany({
     where: {
-      day: {
-        gte: shanghaiReceiptDay(since),
-        lte: shanghaiReceiptDay(new Date(+endAt + 6 * 86400000)),
-      },
+      day: { gte: shanghaiReceiptDay(new Date(first)) },
       cents: { lt: 0 },
     },
     select: { day: true, cents: true, refs: true },
   });
-  const values = new Set(lines.filter((l) => l.day <= day).map((l) => l.cents));
+  const amounts = new Map<string, Set<number>>();
+  for (const l of lines) {
+    if (!amounts.has(l.day)) amounts.set(l.day, new Set());
+    amounts.get(l.day).add(l.cents);
+  }
   const refs = new Set(
     lines.flatMap((l) =>
       Array.isArray(l.refs)
@@ -251,14 +261,34 @@ async function load(db: Reader, day: string, id?: number) {
         : [],
     ),
   );
-  return refunds.map((r) => describe(r, values, refs));
+  return refunds.map((r) => {
+    const at = r.refundedAt || r.createdAt;
+    const dates = new Set([
+      day,
+      shanghaiReceiptDay(new Date(+startAt - 86400000)),
+      shanghaiReceiptDay(at),
+      shanghaiReceiptDay(r.order.paymentTime || r.payment?.paidAt || at),
+    ]);
+    const values = new Set<number>();
+    for (const date of dates)
+      if (amounts.get(date)?.has(-cents(r.amount)))
+        values.add(-cents(r.amount));
+    return describe(r, values, refs);
+  });
 }
 
 export function exchangeSources(
   db: Reader,
   day: string,
+  refundIds?: string[],
 ): Promise<ExchangeSource[]> {
-  return load(db, day);
+  return load(
+    db,
+    day,
+    refundIds
+      ? { in: refundIds.map((id) => Number(id.slice('REFUND:'.length))) }
+      : undefined,
+  );
 }
 
 // Run inside the same serializable transaction as the unique REFUND claim.

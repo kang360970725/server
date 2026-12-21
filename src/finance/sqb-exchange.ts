@@ -8,6 +8,7 @@ export type Exchange = {
   refund: ExchangeSource['refund'];
   state: ExchangeSource['state'];
   included: boolean;
+  priorRefundDay?: string;
   evidence: string;
   block?: string;
   original?: Receipt;
@@ -62,10 +63,11 @@ export function exchangeLeads(
   sources: ExchangeSource[],
   orders: Receipt[],
   bills: Bill[],
+  history: Row[] = [],
 ) {
   const result: {
     order: Receipt;
-    bill: Bill;
+    bill?: Bill;
     exchange: Exchange;
     distance: number;
   }[] = [];
@@ -85,7 +87,10 @@ export function exchangeLeads(
   const available = [...orders, ...pairs.map((r) => r.receipt)];
   for (const source of sources) {
     const { refund } = source;
-    const existing = rows.find((r) => r.receipt?.id === refund.id);
+    const refundDay = refund.time.slice(0, 10);
+    const existing = (refundDay === day ? rows : history).find(
+      (r) => r.receipt?.id === refund.id,
+    );
     if (
       existing &&
       (existing.decision ||
@@ -94,7 +99,9 @@ export function exchangeLeads(
         existing.receipt.cents !== refund.cents)
     )
       continue;
-    const original = rows.find(
+    const original = (
+      source.paymentDay && source.paymentDay !== day ? history : rows
+    ).find(
       (r) =>
         r.receipt?.orderId === refund.orderId && r.receipt.kind === 'INITIAL',
     );
@@ -106,7 +113,7 @@ export function exchangeLeads(
         order.kind !== 'INITIAL' ||
         order.refundStatus ||
         ['REFUNDED', 'CANCELLED'].includes(order.orderStatus) ||
-        order.cents <= -refund.cents ||
+        order.cents < -refund.cents ||
         (original && original.receipt.time > order.time)
       )
         continue;
@@ -114,14 +121,33 @@ export function exchangeLeads(
       if (!customer) continue;
       const direct = pairs.find((r) => r.receipt.id === order.id);
       const amount = order.cents + refund.cents;
-      for (const bill of direct ? [direct.bill] : byAmount.get(amount) || []) {
-        if (bill.cents !== amount || bill.key === paid?.key || bill.day !== day)
+      // A like-for-like replacement has no second cash transaction.
+      const candidates = direct
+        ? [direct.bill]
+        : amount === 0
+          ? [undefined]
+          : byAmount.get(amount) || [];
+      for (const bill of candidates) {
+        if (
+          bill &&
+          (bill.cents !== amount || bill.key === paid?.key || bill.day !== day)
+        )
           continue;
         let block = source.block;
         if (!block && hasReversal(source, paid, bill))
           block = '已有与原款或补差关联的退款流水，不能抵用。';
-        if (!block && !refund.time.startsWith(day))
-          block = '原退单与新单跨日，需核对两日原始收支。';
+        if (
+          !block &&
+          refundDay !== day &&
+          source.state === 'SUCCESS' &&
+          !existing
+        )
+          block = '请先补齐退单日 ' + refundDay + ' 的账单并核实退款记录。';
+        if (!block && source.paymentDay !== day && !paid)
+          block =
+            '未找到原单付款流水，请到 ' +
+            source.paymentDay +
+            ' 补录账单或核对订单与流水。';
         if (
           !block &&
           (!original ||
@@ -132,12 +158,16 @@ export function exchangeLeads(
             original.receipt.cents !== -refund.cents ||
             paid.cents !== -refund.cents ||
             !paid.refs[0] ||
-            !bill.refs[0] ||
-            paid.refs[0] === bill.refs[0])
+            (bill &&
+              (!bill.refs[0] ||
+                paid.refs.some((ref) => bill.refs.includes(ref)))) ||
+            original.decision?.reason?.startsWith('组合核验 ') ||
+            original.decision?.reason?.startsWith('补收核验 '))
         )
           block = '请先核实原单独立付款流水，不能重复使用已占用款项。';
         const time = (s: string) => Date.parse(s.replace(' ', 'T') + '+08:00');
-        const distance = Math.abs(time(order.time) - time(bill.time)) / 1000;
+        const distance =
+          Math.abs(time(order.time) - time(bill?.time || refund.time)) / 1000;
         result.push({
           order,
           bill,
@@ -145,21 +175,26 @@ export function exchangeLeads(
           exchange: {
             refund,
             state: source.state,
-            included: !!existing,
+            included: !!existing && refundDay === day,
+            priorRefundDay:
+              existing && refundDay !== day ? refundDay : undefined,
             block,
             original: original?.receipt,
             payment: paid,
             alreadyReviewed: original?.status === 'reviewed',
             evidence: [
               customer,
+              paid && paid.day !== day ? '原款到账日 ' + paid.day : '',
               source.hint,
               original?.status === 'ambiguous'
                 ? '原款有多笔同额候选，请核对原付款流水号'
                 : '',
-              '补差到账与新单确认相隔' +
-                (distance < 60
-                  ? distance + ' 秒'
-                  : Math.round(distance / 60) + ' 分钟'),
+              !bill
+                ? '原单与新单等额，无需额外补差'
+                : '补差到账与新单确认相隔' +
+                  (distance < 60
+                    ? distance + ' 秒'
+                    : Math.round(distance / 60) + ' 分钟'),
             ]
               .filter(Boolean)
               .join('。'),
