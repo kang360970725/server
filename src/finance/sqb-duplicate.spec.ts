@@ -97,6 +97,10 @@ async function fixture() {
       update: async ({ where, data }: any) =>
         Object.assign(orders[where.id - 1], data),
     },
+    memberProfile: {
+      findUnique: async () => ({ userId: 9 }),
+      update: jest.fn(),
+    },
     orderReceipt: { findMany: async () => snaps },
     orderDispatch: { findMany: async () => [], updateMany: jest.fn() },
     orderSettlement: { update: jest.fn() },
@@ -113,7 +117,9 @@ async function fixture() {
       findMany: async () => events,
       create: async ({ data }: any) => events.push(data),
     },
+    memberBalanceLotUsage: { findFirst: jest.fn() },
     walletTransaction: {
+      findFirst: jest.fn(),
       findMany: async () => wallet.map((t) => ({ ...t })),
       update: async ({ where, data }: any) =>
         Object.assign(
@@ -185,6 +191,121 @@ async function fixture() {
 }
 
 describe('duplicate dispatch corrections', () => {
+  async function linked() {
+    const f = await fixture();
+    for (const o of f.orders) {
+      o.customerUserId = 9;
+      o.orderSource = 'CUSTOMER_SERVICE_MANUAL';
+      o.latestPaymentId = o.id + 10;
+      o.payments = [
+        {
+          id: o.latestPaymentId,
+          channel: 'MANUAL_CONFIRMED',
+          status: 'SUCCESS',
+          amount: o.id === 1 ? 158 : 395,
+          currency: 'CNY',
+        },
+      ];
+    }
+    return f;
+  }
+  it.each([true, false])(
+    'allows linked manual 158 + 395 against 395, partial=%s',
+    async (partial) => {
+      const f = await linked();
+      const preview = await duplicatePair(f.db, f.rows, f.body);
+      expect(preview.options.map((p) => p.memberLinked)).toEqual([true, true]);
+      expect(preview.token).not.toBe(f.body.token);
+      const target = partial ? f.supplement : f.initial;
+      await correctPair(
+        f.db,
+        f.service,
+        user,
+        { ...f.body, token: preview.token, receiptId: target.id },
+        f.rows,
+      );
+      expect(f.corrections).toMatchObject([
+        {
+          orderId: target.orderId,
+          amount: 395,
+          remainingAmount: partial ? 158 : 0,
+          raw: { customerPayout: false },
+        },
+      ]);
+      expect(f.db.memberProfile.update).toHaveBeenCalledTimes(1);
+      expect(f.logs).toHaveLength(2);
+    },
+  );
+  it.each([
+    [{ customerUserId: 8 }, '不同会员'],
+    [{ balanceSettlementMode: 'RESERVE_CAPTURE' }, '储值'],
+    [{ balanceCapturedAmount: 1 }, '储值'],
+    [{ balanceReservationStatus: 'HELD' }, '储值'],
+    [{ balancePendingSupplementAmount: 1 }, '储值'],
+    [{ memberBalanceReservation: { id: 1 } }, '储值'],
+    [{ payments: [] }, '缺少'],
+    [{ payments: [{ channel: 'BALANCE' }] }, '储值'],
+    [
+      {
+        payments: [
+          {
+            channel: 'MANUAL',
+            id: 11,
+            amount: 100,
+            status: 'SUCCESS',
+            currency: 'CNY',
+          },
+        ],
+      },
+      '金额',
+    ],
+  ] as const)(
+    'blocks incompatible payment evidence %j',
+    async (change, reason) => {
+      const f = await linked();
+      Object.assign(f.orders[0], change);
+      await expect(duplicatePair(f.db, f.rows, f.body)).rejects.toThrow(reason);
+      expect(f.corrections).toHaveLength(0);
+    },
+  );
+  it.each(['walletTransaction', 'memberBalanceLotUsage'])(
+    'rejects contradictory balance evidence in %s after preview',
+    async (table) => {
+      const f = await linked();
+      const preview = await duplicatePair(f.db, f.rows, f.body);
+      f.db[table].findFirst.mockResolvedValue({ id: 123 });
+      await expect(
+        correctPair(
+          f.db,
+          f.service,
+          user,
+          { ...f.body, token: preview.token },
+          f.rows,
+        ),
+      ).rejects.toThrow('储值扣款');
+      expect(f.decisions).toHaveLength(0);
+      expect(f.corrections).toHaveLength(0);
+    },
+  );
+
+  it('checks stored value again in the order service before writes', async () => {
+    const f = await linked();
+    f.db.order.findUnique = async () => ({
+      ...f.orders[1],
+      balanceReservedAmount: 395,
+    });
+    await expect(
+      f.service.correctDuplicateReceiptTx(f.db, {
+        orderId: 2,
+        keepOrderId: 1,
+        cents: 395,
+        partial: false,
+      }),
+    ).rejects.toThrow('储值');
+    expect(f.corrections).toHaveLength(0);
+    expect(f.decisions).toHaveLength(0);
+  });
+
   it('executes the recheck and writes in the same serializable transaction, and fails closed if the wallet is inconsistent', async () => {
     const f = await fixture();
     f.orders[1].settlements[0].finalEarnings = 300;

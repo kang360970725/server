@@ -76,6 +76,7 @@ function setup(included = false) {
       time: day + ' 04:15:00',
     });
   const db: any = {
+    financeDailyReceipt: { findMany: jest.fn().mockResolvedValue([]) },
     order: {
       findMany: async ({ where }) => (where.id ? [old, target] : []),
       findUnique: async () => target,
@@ -327,6 +328,20 @@ describe('replacement order checks', () => {
               (d) => d.day === e.day || (d.paidDay && d.paidDay === e.paidDay),
             ),
         );
+      const stored = f.lines.shift();
+      expect(await f.card()).toMatchObject({
+        confirmable: false,
+        exchange: { historyDay: before, missingStatement: true },
+      });
+      expect(f.reviews).toHaveLength(0);
+      f.db.financeDailyReceipt.findMany.mockResolvedValueOnce([
+        { day: before },
+      ]);
+      expect(await f.card()).toMatchObject({
+        confirmable: false,
+        exchange: { historyDay: before, missingStatement: false },
+      });
+      f.lines.unshift(stored);
       expect(await f.card()).toMatchObject({
         confirmable: true,
         exchange: { payment: { day: before, refs: ['old-flow'] } },

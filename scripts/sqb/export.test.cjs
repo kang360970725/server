@@ -82,3 +82,26 @@ test('diagnostics do not echo merchant text', () => {
     'DATE_MISMATCH',
   );
 });
+
+const { freshApplication } = require('./browser.cjs');
+test('Dec 19 catch-up at Dec 21 14:04 trusts only a newly submitted Shanghai task', () => {
+  const start = Date.parse('2026-12-21T14:04:23.193+08:00');
+  const seen = '2026-12-21 14:04:23';
+  const old = ['2026-12-20 18:15:11', '2026-12-21 14:04:22', seen];
+  const prior = new Set([seen]);
+  const pick = (rows) => freshApplication(rows, prior, start, start + 160000);
+  assert.equal(pick([...old, '2026-12-21 15:15:11']), undefined);
+  const stamp = '2026-12-21 14:04:24';
+  assert.equal(pick([...old, stamp]), stamp);
+  assert.throws(() => pick([stamp, stamp]), /多个/);
+  assert.throws(() => pick([stamp, '2026-12-21 14:04:25']), /多个/);
+  assert.equal(failureCode(new Error('多个新导出任务')), 'AMBIGUOUS_TASK');
+});
+test('a new task can appear in the same second or across midnight', () => {
+  const start = Date.parse('2026-12-21T23:59:59.910+08:00');
+  for (const stamp of ['2026-12-21 23:59:59', '2026-12-22 00:00:01'])
+    assert.equal(
+      freshApplication([stamp], new Set(), start, start + 3000),
+      stamp,
+    );
+});

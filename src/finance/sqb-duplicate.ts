@@ -6,6 +6,11 @@ import {
 import type { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import type { OrdersService } from '../orders/orders.service';
+import {
+  duplicatePaymentFields,
+  manualChannels as manual,
+  requireManualPayment,
+} from './sqb-duplicate-payment';
 import { verifyMergeOrders } from './sqb-combine';
 import { identity, type Row } from './sqb-follow';
 
@@ -46,7 +51,6 @@ export type Correction = Case & {
   evidenceConfirmed?: boolean;
 };
 const cents = (n: unknown) => Math.round(Number(n) * 100);
-const manual = new Set(['MANUAL_CONFIRMED', 'MANUAL_SHOUQIANBA', 'MANUAL']);
 
 // Rebuild the two choices from saved evidence. Never accept an amount, order
 // number or replacement bill supplied by the browser.
@@ -76,29 +80,15 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
       updatedAt: true,
       projectId: true,
       customerGameId: true,
-      customerUserId: true,
+      ...duplicatePaymentFields,
       isGifted: true,
       isPaid: true,
-      isTestPayment: true,
       orderSource: true,
       status: true,
       paidAmount: true,
-      balanceSettlementMode: true,
-      latestPaymentId: true,
       projectSnapshot: true,
       project: { select: { billingMode: true } },
       refunds: { select: { id: true } },
-      payments: {
-        select: {
-          id: true,
-          status: true,
-          channel: true,
-          isTestPayment: true,
-          transactionId: true,
-          providerSn: true,
-          clientSn: true,
-        },
-      },
     },
   });
   const byId = new Map(orders.map((o) => [o.id, o]));
@@ -170,6 +160,12 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
       (a, b) =>
         +a.order.createdAt - +b.order.createdAt || a.order.id - b.order.id,
     );
+  if (
+    pair[0].order.customerUserId &&
+    pair[1].order.customerUserId &&
+    pair[0].order.customerUserId !== pair[1].order.customerUserId
+  )
+    throw new ConflictException('两单关联了不同会员，请先核实客户身份');
   const supplements = pair.filter((p) => p.receipt.kind === 'SUPPLEMENT');
   const crossProject = pair[0].order.projectId !== pair[1].order.projectId;
   if (supplements.length > 1 || (crossProject && !supplements.length))
@@ -187,14 +183,13 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
     where: { orderId: { in: pair.map((p) => p.order.id) } },
   });
   for (const { receipt: r, order: o } of pair) {
+    requireManualPayment(o);
     if (
       !r.time.startsWith(day) ||
       r.serial !== o.autoSerial ||
       r.refs.some((ref) => bill.refs.includes(ref)) ||
       !o.isPaid ||
       o.isGifted ||
-      o.isTestPayment ||
-      o.customerUserId ||
       o.refunds.length ||
       (o.orderSource &&
         o.orderSource !== 'CUSTOMER_SERVICE_MANUAL' &&
@@ -207,20 +202,7 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
             'STORE_PENDING_SETTLEMENT',
             'LIVE_LUCKY_BAG_GIFT',
           ].includes(o.orderSource))) ||
-      !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(o.status) ||
-      o.balanceSettlementMode === 'RESERVE_CAPTURE' ||
-      o.payments.length > 1 ||
-      (o.latestPaymentId && !o.payments.length) ||
-      o.payments.some(
-        (p) =>
-          p.id !== o.latestPaymentId ||
-          !manual.has(p.channel) ||
-          p.status !== 'SUCCESS' ||
-          p.isTestPayment ||
-          p.transactionId ||
-          p.providerSn ||
-          p.clientSn,
-      )
+      !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(o.status)
     )
       throw new ConflictException(
         o.autoSerial +
@@ -231,6 +213,17 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
               : ' 的收款渠道或状态不符合人工退单条件，请检查是否为普通人工订单'),
       );
     const parts = snapshots.filter((s) => s.orderId === o.id);
+    // Hourly extensions can leave the original payment at the initial amount.
+    const initial = parts.find((s) => s.kind === 'INITIAL');
+    if (
+      o.payments.length &&
+      ![cents(o.paidAmount), cents(initial?.amount)].includes(
+        cents(o.payments[0].amount),
+      )
+    )
+      throw new ConflictException(
+        o.autoSerial + ' 人工收款金额与首款或实收不一致',
+      );
     if (
       parts.some((s) => !manual.has(s.channel) || cents(s.amount) <= 0) ||
       (parts.length &&
@@ -260,6 +253,25 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
         o.autoSerial + ' 无法按此金额退整单，请核实实收和补款',
       );
   }
+  // Check both orders, including the one whose receipt would be retained.
+  const paymentIds = pair.flatMap(({ order }) =>
+    order.payments.map((p) => p.id),
+  );
+  if (
+    (await db.walletTransaction.findFirst({
+      where: {
+        orderId: { in: pair.map(({ order }) => order.id) },
+        sourceType: 'ORDER_PAYMENT_BALANCE',
+      },
+      select: { id: true },
+    })) ||
+    (paymentIds.length &&
+      (await db.memberBalanceLotUsage.findFirst({
+        where: { sourceType: 'ORDER_PAYMENT', sourceId: { in: paymentIds } },
+        select: { id: true },
+      })))
+  )
+    throw new ConflictException('关联订单存在储值扣款记录，不能按人工收款冲减');
   const caseIds = [
     ...selected.map((r) => identity(day, r)),
     day + ':B:' + bill.key,
@@ -286,6 +298,7 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
   const options = pair.map(({ receipt: r, order: o }) => ({
     ...r,
     project: (o.projectSnapshot as { name?: string })?.name,
+    memberLinked: !!o.customerUserId,
     remaining: cents(o.paidAmount) - amount,
     createdAt: o.createdAt.toISOString(),
   }));
@@ -300,6 +313,8 @@ export async function duplicatePair(db: Db, rows: Row[], input: Case) {
           p.order.updatedAt,
           p.order.projectId,
           p.order.customerGameId,
+          p.order.customerUserId,
+          p.order.payments,
         ]),
         other.receipt.id,
         other.status,

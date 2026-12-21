@@ -333,8 +333,29 @@ export class SqbController {
   async upload(
     @Req() req: Actor,
     @UploadedFile() file: { buffer: Buffer },
-    @Body() body: { confirm?: string; syncDay?: string },
+    @Body() body: { confirm?: string; syncDay?: string; historyDay?: string },
   ) {
+    if (body.historyDay !== undefined) {
+      validateDay(body.historyDay);
+      if (
+        body.syncDay !== undefined ||
+        body.historyDay >= shanghaiReceiptDay(new Date())
+      )
+        throw new BadRequestException('请指定唯一的历史交易日');
+      if (!process.env.SQB_STORE_NO?.trim())
+        throw new BadRequestException('历史补录需要先配置门店号');
+      if (await this.savedDay(body.historyDay))
+        throw new ConflictException(
+          '已有日账或流水，不能重复补录，请核对历史明细',
+        );
+      return this.parseUpload(
+        req,
+        file,
+        { syncDay: body.historyDay, confirm: body.confirm },
+        false,
+        true,
+      );
+    }
     return this.parseUpload(req, file, body, false);
   }
 
@@ -343,6 +364,7 @@ export class SqbController {
     file: { buffer: Buffer },
     body: { confirm?: string; syncDay?: string },
     internal: boolean,
+    historical = false,
   ) {
     if (!file?.buffer) throw new BadRequestException('请选择账单');
     const {
@@ -372,7 +394,11 @@ export class SqbController {
         days[0] >= shanghaiReceiptDay(new Date()) ||
         duplicates)
     )
-      throw new BadRequestException('自动同步仅接受已校验的完整历史单日流水');
+      throw new BadRequestException(
+        historical
+          ? '请上传 ' + body.syncDay + ' 当日完整流水，需含原表汇总且无重复'
+          : '自动同步仅接受已校验的完整历史单日流水',
+      );
     const existing = await this.db.sqbStatementLine.findMany({
       where: { key: { in: lines.map((l) => l.key) } },
     });
@@ -393,6 +419,11 @@ export class SqbController {
       return !old;
     });
     const token = createHash('sha256')
+      .update(
+        historical
+          ? 'history:' + body.syncDay + ':' + req.user.userId + ':'
+          : '',
+      )
       .update(file.buffer)
       .update(JSON.stringify(fresh.map((r) => r.key)))
       .digest('hex');
@@ -495,7 +526,7 @@ export class SqbController {
                 version: (prev?.version || 0) + 1,
                 action: internal ? 'sync' : 'upload',
                 operatorId,
-                note: '',
+                note: historical ? '换单核查 · 历史账单补录' : '',
                 snapshot: JSON.parse(
                   JSON.stringify({
                     rows: openRows(rows),
@@ -518,7 +549,10 @@ export class SqbController {
             });
           }
         },
-        { timeout: 20000 },
+        {
+          timeout: 20000,
+          ...(historical ? { isolationLevel: 'Serializable' as const } : {}),
+        },
       );
     } catch (e) {
       if (['P2002', 'P2034'].includes(e.code))
@@ -866,7 +900,7 @@ export class SqbController {
       history.push(...prior);
       for (const id of await this.mergeLocks(d, prior)) locked.add(id);
     }
-    return analyse(
+    const result = analyse(
       day,
       rows,
       meta,
@@ -876,6 +910,27 @@ export class SqbController {
       leads,
       history,
     );
+    // A manually saved total can exist even when there are no statement lines.
+    const missing = result.cards.filter((c) => c.exchange?.missingStatement);
+    if (missing.length) {
+      const days = [...new Set(missing.map((c) => c.exchange.historyDay))];
+      const saved = new Set(
+        (
+          await this.db.financeDailyReceipt.findMany({
+            where: { day: { in: days } },
+            select: { day: true },
+            distinct: ['day'],
+          })
+        ).map((r) => r.day),
+      );
+      for (const card of missing) {
+        if (!saved.has(card.exchange.historyDay)) continue;
+        card.exchange.missingStatement = false;
+        card.next = card.exchange.block =
+          '该日已有日账，暂缺收钱吧明细。请先核实原日账，避免重复入账。';
+      }
+    }
+    return result;
   }
 
   @Post('confirm-group')

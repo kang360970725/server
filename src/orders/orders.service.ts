@@ -11,6 +11,7 @@ import {PrismaService} from '../prisma/prisma.service';
 import {CreateOrderDto} from './dto/create-order.dto';
 import {AcceptDispatchDto} from './dto/accept-dispatch.dto';
 import {MarkPaidDto} from './dto/mark-paid.dto';
+import {paymentEvidence, requireManualPayment} from '../finance/sqb-duplicate-payment';
 import {recordOrderSupplementTx} from '../finance/order-receipts.util';
 import {
     BillingMode,
@@ -254,7 +255,7 @@ export class OrdersService {
         return actualPaidAmount;
     }
 
-    private async recalculateMemberTotalConsumeTx(tx: any, userIdInput: number) {
+    private async recalculateMemberTotalConsumeTx(tx: any, userIdInput: number, createMissingProfile = true) {
         const userId = Number(userIdInput || 0);
         if (!userId) return 0;
         const orders = await tx.order.findMany({
@@ -291,7 +292,7 @@ export class OrdersService {
                 where: {userId},
                 data: {totalConsumeAmount},
             });
-        } else {
+        } else if (createMissingProfile) {
             await tx.memberProfile.create({
                 data: {
                     userId,
@@ -6054,13 +6055,15 @@ export class OrdersService {
         const order = await tx.order.findUnique({
             where: {id: orderId},
             include: {
+                ...paymentEvidence,
                 settlements: true, dispatches: {include: {participants: true}},
                 refunds: true, project: {select: {billingMode: true}},
             },
         });
+        if (order) requireManualPayment(order);
         const remaining = Math.round(Number(order?.paidAmount) * 100) - cents;
-        if (!order?.isPaid || order.isGifted || order.customerUserId || order.refunds.length ||
-            !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(order.status) || order.balanceSettlementMode === 'RESERVE_CAPTURE' ||
+        if (!order?.isPaid || order.isGifted || order.refunds.length ||
+            !['COMPLETED', 'ARCHIVED', 'REVIEWED'].includes(order.status) ||
             !Number.isSafeInteger(cents) || cents <= 0 || orderId === keepOrderId ||
             (partial ? remaining <= 0 || this.getBillingModeFromOrder(order) !== BillingMode.HOURLY : remaining !== 0) ||
             await tx.liveTournamentEntry.findFirst({where: {orderId}})) {
@@ -6070,6 +6073,9 @@ export class OrdersService {
             where: {orderId}, select: {id: true, status: true, sourceType: true, sourceId: true, remark: true},
         });
         const before = await walletRows();
+        if (before.some(t => t.sourceType === 'ORDER_PAYMENT_BALANCE')) {
+            throw new ConflictException('存在储值支付流水，不能按人工收款冲减');
+        }
         if (before.some(t => ['ORDER_SETTLEMENT_RECALC', 'ORDER_SETTLEMENT_REVERSAL', 'ORDER_SETTLEMENT_ORPHAN_REVERSAL'].includes(t.sourceType))) {
             throw new ConflictException('订单已有结算重算或冲正流水，请先人工复核钱包');
         }
@@ -6086,6 +6092,9 @@ export class OrdersService {
             await this.recalculatePartialRefundTx(tx, order, operatorId, cents / 100, remaining / 100, false, [], reason);
         } else {
             await this.reverseFullRefundTx(tx, order, operatorId, now, reason);
+        }
+        if (order.customerUserId) {
+            await this.recalculateMemberTotalConsumeTx(tx, order.customerUserId, false);
         }
         await this.rebuildPerformanceAndFinanceByOrderId({tx, orderId});
         const prior = new Map(before.map(t => [t.id, t.status]));

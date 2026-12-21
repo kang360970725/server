@@ -73,12 +73,48 @@ async function openTasks(page, title, list, afterSubmit, step) {
     .waitFor({ state: 'hidden' });
 }
 
+// The 15:00 release threshold is relative to the trade date (worker.cjs).
+// For catch-up runs it may already have elapsed several days ago.
+async function applicationTimes(page, rows) {
+  const index = await page
+    .getByRole('columnheader', { name: '申请时间' })
+    .first()
+    .evaluate((header) => header.cellIndex);
+  return rows.evaluateAll(
+    (items, col) =>
+      items.map((row) => {
+        const text = row.cells?.[col]?.textContent?.trim() || '';
+        return text.replace(/\s+/g, ' ');
+      }),
+    index,
+  );
+}
+
+function freshApplication(times, prior, submitted, now) {
+  let found;
+  for (const stamp of times) {
+    if (prior.has(stamp) || !/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(stamp))
+      continue;
+    const at = Date.parse(stamp.replace(' ', 'T') + '+08:00');
+    if (
+      !Number.isFinite(at) ||
+      at < Math.floor(submitted / 1000) * 1000 ||
+      at > now + 5000
+    )
+      continue;
+    check(!found, '多个新导出任务');
+    found = stamp;
+  }
+  return found;
+}
+
 function failureCode(e) {
   if (e?.name === 'TimeoutError') return 'TIMEOUT';
   const msg = String(e?.message || '');
   if (/strict mode violation/.test(msg)) return 'MULTIPLE_ELEMENTS';
   if (/未找到对应日期/.test(msg)) return 'DATE_NOT_FOUND';
   if (/时间范围未生效/.test(msg)) return 'DATE_MISMATCH';
+  if (msg === '多个新导出任务') return 'AMBIGUOUS_TASK';
   if (/^导出失败$/.test(msg)) return 'PROVIDER_FAILED';
   if (/未找到当天生成/.test(msg)) return 'NO_FRESH_TASK';
   if (/文件过大|文件过多/.test(msg)) return 'FILE_LIMIT';
@@ -151,25 +187,20 @@ async function download(day, login, verify = false, fresh = false) {
     };
     const today = shanghaiReceiptDay(new Date());
     // Only reuse today's export after the provider's afternoon fee update.
-    let recent = row.filter({
-      hasText:
-        verify && !fresh
-          ? new RegExp('生成成功|生成中')
-          : new RegExp(today + ' (1[5-9]|2[0-3]):'),
+    const reusable = row.filter({
+      hasText: verify
+        ? new RegExp('生成成功|生成中')
+        : new RegExp(today + ' (1[5-9]|2[0-3]):'),
     });
     await page
       .locator('.ant-spin-spinning')
       .first()
       .waitFor({ state: 'hidden' });
-    if (fresh) {
-      // Never trust an existing, potentially filtered, same-day export.
-      const prior = (await row.allTextContents()).flatMap(
-        (t) => t.match(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/g) || [],
-      );
-      if (prior.length)
-        recent = recent.filter({ hasNotText: new RegExp(prior.join('|')) });
-    }
-    const submit = fresh || !(await recent.count());
+    const prior = fresh
+      ? new Set(await applicationTimes(page, row))
+      : undefined;
+    const submit = fresh || !(await reusable.count());
+    let submitted, application;
     if (submit) {
       step('CLOSE_BASELINE');
       await close();
@@ -232,14 +263,32 @@ async function download(day, login, verify = false, fresh = false) {
       await verifyDates();
 
       step('SUBMIT');
+      submitted = Date.now();
       await button('订单导出').click();
       step('SUBMIT_CLICKED');
     }
     for (let i = 0; i < 24; i++) {
       await openTasks(page, title, list, submit && i === 0, step);
       step('FIND_FRESH_TASK');
-      if (await recent.count()) {
-        const task = recent.first();
+      let recent = reusable;
+      if (fresh) {
+        const times = await applicationTimes(page, row);
+        const stamp = freshApplication(times, prior, submitted, Date.now());
+        if (stamp) {
+          check(!application || application === stamp, '多个新导出任务');
+          application = stamp;
+        }
+        // Re-locate by time instead of a row index that may change during a refresh.
+        recent = stamp
+          ? row.filter({
+              has: page.getByRole('cell', { name: stamp, exact: true }),
+            })
+          : null;
+      }
+      const count = recent ? await recent.count() : 0;
+      if (count) {
+        if (fresh) check(count === 1, '多个新导出任务');
+        const task = fresh ? recent : recent.first();
         check(
           !(await task.getByText('生成失败', { exact: true }).count()),
           '导出失败',
@@ -285,4 +334,12 @@ async function download(day, login, verify = false, fresh = false) {
     await ctx.close();
   }
 }
-module.exports = { download, limit, check, unpack, openTasks, failureCode };
+module.exports = {
+  freshApplication,
+  download,
+  limit,
+  check,
+  unpack,
+  openTasks,
+  failureCode,
+};

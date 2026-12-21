@@ -52,6 +52,80 @@ describe('scheduled statements', () => {
     return { c, db };
   }
   const actor = { user: { userId: 7 } };
+  it('binds a historical upload to its merchant, day and reviewer before manual confirmation', async () => {
+    const { db, c } = setup();
+    const historyDay = '2026-10-22';
+    const original = {
+      buffer: Buffer.from(file.toString().replace(day, historyDay)),
+    };
+    const preview = await c.upload(actor, original, { historyDay });
+    expect(preview).toMatchObject({
+      verified: true,
+      days: [historyDay],
+      count: 1,
+    });
+    await expect(
+      c.upload(actor, { buffer: file }, { historyDay }),
+    ).rejects.toThrow(historyDay);
+    await expect(
+      c.upload(actor, original, { historyDay, syncDay: day }),
+    ).rejects.toThrow();
+    await expect(
+      c.upload(actor, original, { historyDay, confirm: 'wrong' }),
+    ).rejects.toThrow();
+    await expect(
+      c.upload({ user: { userId: 19 } }, original, {
+        historyDay,
+        confirm: preview.token,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      c.upload(actor, original, { confirm: preview.token }),
+    ).rejects.toThrow();
+    process.env.SQB_STORE_NO = '002';
+    await expect(c.upload(actor, original, { historyDay })).rejects.toThrow(
+      '门店',
+    );
+    process.env.SQB_STORE_NO = '001';
+    expect(db.$transaction).not.toHaveBeenCalled();
+    db.sqbStatementLine.findMany.mockImplementation(
+      async () => db.sqbStatementLine.createMany.mock.calls[0]?.[0].data || [],
+    );
+    await c.upload(actor, original, { historyDay, confirm: preview.token });
+    expect(db.sqbFollowUp.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        day: historyDay,
+        action: 'upload',
+        operatorId: 7,
+      }),
+    });
+    expect(db.financeDailyReceipt.create).toHaveBeenCalledTimes(1);
+    expect(db.sqbStatementLine.createMany).toHaveBeenCalledTimes(1);
+    expect(worker.getStatement).not.toHaveBeenCalled();
+    db.sqbStatementLine.findFirst.mockResolvedValue({ key: 'existing' });
+    await expect(c.upload(actor, original, { historyDay })).rejects.toThrow(
+      '重复补录',
+    );
+  });
+  it('rejects a concurrent saved day inside the transaction', async () => {
+    const { db, c } = setup();
+    const preview = await c.upload(
+      actor,
+      { buffer: file },
+      { historyDay: day },
+    );
+    db.financeDailyReceipt.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ day });
+    await expect(
+      c.upload(
+        actor,
+        { buffer: file },
+        { historyDay: day, confirm: preview.token },
+      ),
+    ).rejects.toThrow('已有日账');
+    expect(db.sqbStatementLine.createMany).not.toHaveBeenCalled();
+  });
   it('keeps writes disabled in preview, and blocks mismatched stores', async () => {
     const { db, c } = setup();
     expect(await c.sync(actor, { day, mode: 'preview' })).toMatchObject({

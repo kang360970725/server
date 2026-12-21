@@ -11,6 +11,8 @@ export type Exchange = {
   priorRefundDay?: string;
   evidence: string;
   block?: string;
+  historyDay?: string;
+  missingStatement?: boolean;
   original?: Receipt;
   payment?: Bill;
   alreadyReviewed?: boolean;
@@ -72,6 +74,7 @@ export function exchangeLeads(
     distance: number;
   }[] = [];
   if (!sources.length) return result;
+  const saved = new Set(history.map((r) => r.bill?.day).filter(Boolean));
   const pairs = rows.filter(
     (r) =>
       r.status === 'amount' &&
@@ -136,18 +139,24 @@ export function exchangeLeads(
         let block = source.block;
         if (!block && hasReversal(source, paid, bill))
           block = '已有与原款或补差关联的退款流水，不能抵用。';
+        let historyDay: string | undefined;
         if (
           !block &&
-          refundDay !== day &&
+          refundDay < day &&
           source.state === 'SUCCESS' &&
           !existing
-        )
-          block = '请先补齐退单日 ' + refundDay + ' 的账单并核实退款记录。';
-        if (!block && source.paymentDay !== day && !paid)
-          block =
-            '未找到原单付款流水，请到 ' +
-            source.paymentDay +
-            ' 补录账单或核对订单与流水。';
+        ) {
+          historyDay = refundDay;
+          block = saved.has(refundDay)
+            ? '退单日已有账单，请核对退款记录。'
+            : '请先补齐退单日 ' + refundDay + ' 的账单并核实退款记录。';
+        }
+        if (!block && source.paymentDay && source.paymentDay < day && !paid) {
+          historyDay = source.paymentDay;
+          block = saved.has(historyDay)
+            ? '原付款日已有账单，未找到对应流水，请核对原单明细。'
+            : '缺少 ' + historyDay + ' 的收钱吧账单，请补录后核实原单付款。';
+        }
         if (
           !block &&
           (!original ||
@@ -179,6 +188,8 @@ export function exchangeLeads(
             priorRefundDay:
               existing && refundDay !== day ? refundDay : undefined,
             block,
+            historyDay,
+            missingStatement: historyDay ? !saved.has(historyDay) : undefined,
             original: original?.receipt,
             payment: paid,
             alreadyReviewed: original?.status === 'reviewed',
