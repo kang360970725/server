@@ -1,7 +1,7 @@
 import { isStored, storedFields } from './payment-source';
 import type { Prisma } from '@prisma/client';
 import { Injectable } from '@nestjs/common';
-import { ReceiptItem, receiptRange, reconcileReceipts } from './receipt-reconciliation';
+import { pendingPartial, ReceiptItem, receiptRange, reconcileReceipts } from './receipt-reconciliation';
 import { PrismaService } from '../prisma/prisma.service';
 import { FinanceDashboardSummaryDto } from './dto/finance-dashboard-summary.dto';
 import { FinanceDashboardTrendDto } from './dto/finance-dashboard-trend.dto';
@@ -762,7 +762,7 @@ export class FinanceService {
                     select: { ...storedFields, id: true, autoSerial: true, orderSource: true, status: true, paidAmount: true, paymentTime: true,
                         dispatcherId: true, dispatcher: { select: { name: true, userType: true } },
                         refunds: { where: { status: { in: ['SUCCESS', 'MANUAL_REQUIRED'] } },
-                            select: { status: true, amount: true, refundedAt: true } },
+                            select: { status: true, amount: true, refundedAt: true, refundType: true, remainingAmount: true, externalRefundId: true } },
                         latestPayment: { select: {
                             channel: true, paymentNo: true, clientSn: true, providerSn: true, transactionId: true,
                         } } },
@@ -791,7 +791,7 @@ export class FinanceService {
                     where: { id: { in: snapshotOrderIds } },
                     select: { ...storedFields, id: true, status: true,
                         refunds: { where: { status: { in: ['SUCCESS', 'MANUAL_REQUIRED'] } },
-                            select: { status: true, amount: true, refundedAt: true } },
+                            select: { status: true, amount: true, refundedAt: true, refundType: true, remainingAmount: true, externalRefundId: true } },
                         latestPayment: { select: {
                         paymentNo: true, clientSn: true, providerSn: true, transactionId: true,
                     } } },
@@ -802,6 +802,7 @@ export class FinanceService {
                 orderStatus: item.status,
                 refundStatus: item.refunds?.some((refund) => refund.status === 'SUCCESS') ? 'SUCCESS'
                     : item.refunds?.some((refund) => refund.status === 'MANUAL_REQUIRED') ? 'MANUAL_REQUIRED' : null,
+                pendingPartial: pendingPartial(item.refunds),
                 refundAmount: item.refunds?.reduce((sum, refund) => sum + Number(refund.amount || 0), 0) || 0,
             }]));
             const tracked = orders.length ? await tx.orderReceipt.findMany({
@@ -818,6 +819,7 @@ export class FinanceService {
                 orderStatus: o.status,
                 refundStatus: o.refunds?.some((item) => item.status === 'SUCCESS') ? 'SUCCESS'
                     : o.refunds?.some((item) => item.status === 'MANUAL_REQUIRED') ? 'MANUAL_REQUIRED' : null,
+                pendingPartial: pendingPartial(o.refunds),
                 refundAmount: o.refunds?.reduce((sum, item) => sum + Number(item.amount || 0), 0) || 0,
                 dispatcherId: o.dispatcherId, dispatcherName: o.dispatcher?.name, dispatcherUserType: o.dispatcher?.userType,
             }));
@@ -832,6 +834,7 @@ export class FinanceService {
                     orderStatus: snapshotOrder?.orderStatus,
                     refundStatus: snapshotOrder?.refundStatus,
                     refundAmount: snapshotOrder?.refundAmount,
+                    pendingPartial: snapshotOrder?.pendingPartial,
                     dispatcherId: s.dispatcherId, dispatcherName: s.dispatcherName, dispatcherUserType: s.dispatcherType,
                 });
             }

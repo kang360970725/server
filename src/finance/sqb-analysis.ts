@@ -1,3 +1,4 @@
+import { partialPairs } from './sqb-partial';
 import { exchangeLeads, type Exchange } from './sqb-exchange';
 import type { ExchangeSource } from './sqb-exchange-source';
 import { createHash } from 'node:crypto';
@@ -21,6 +22,7 @@ type Kind =
   | 'overpay'
   | 'different'
   | 'split'
+  | 'partial'
   | 'short'
   | 'duplicate'
   | 'later'
@@ -88,10 +90,17 @@ export function analyse(
       project: typeof project === 'string' ? project : undefined,
     };
   };
+  const partials = partialPairs(rows).filter(
+    ({ order, flow }) =>
+      !locked.has(identity(day, order)) && !locked.has(identity(day, flow)),
+  );
+  const reduced = new Set(partials.flatMap(({ order, flow }) => [order, flow]));
   const orders = rows
-    .filter((r) => eligible(r) && r.status === 'systemOnly')
+    .filter((r) => !reduced.has(r) && eligible(r) && r.status === 'systemOnly')
     .map((r) => r.receipt);
-  const bills = rows.filter(free).map((r) => r.bill);
+  const bills = rows
+    .filter((r) => !reduced.has(r) && free(r))
+    .map((r) => r.bill);
   const cards: {
     id: string;
     kind: Kind;
@@ -193,6 +202,22 @@ export function analyse(
       conflict: false,
     });
   };
+  for (const { order, flow, trial } of partials) {
+    add(
+      'partial',
+      [order.receipt],
+      [flow.bill],
+      '原记录 ¥' +
+        (trial.original / 100).toFixed(2) +
+        '，待确认退款 ¥' +
+        (trial.pending / 100).toFixed(2) +
+        '，剩余金额与收钱吧流水一致，收款时间相差 ' +
+        trial.seconds +
+        ' 秒。',
+      '请核对付款凭证和实际退款记录。若只收了剩余金额，请勿再次退款。核实前保留差额。',
+      0,
+    );
+  }
   const replacements = exchangeLeads(
     day,
     rows,

@@ -307,6 +307,23 @@ export function buildChecklist(
     return task;
   };
 
+  for (const card of analysis.cards) {
+    if (card.kind !== 'partial') continue;
+    const order = rows.find((r) => r.receipt?.id === card.orders[0].id);
+    const flow = rows.find((r) => r.bill?.key === card.bills[0].key);
+    const members = [...new Set([order, flow])];
+    if (members.some((r) => !r || !left.has(r) || locked.has(identity(day, r))))
+      continue;
+    add(
+      members,
+      '部分退款待确认，是否只收了 ' + yuan(card.bills[0].cents) + '？',
+      [card.reason],
+      card.next,
+      0,
+      card.id,
+    );
+  }
+
   // A void followed by re-dispatch may leave the initial and supplement
   // paired to real money while the replacements are missing a second payment.
   for (const old of metadata) {

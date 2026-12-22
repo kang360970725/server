@@ -1,3 +1,4 @@
+import { partialPairs } from './sqb-partial';
 import type { Row } from './sqb-follow';
 import { poolSummary } from './sqb-pool';
 
@@ -21,6 +22,7 @@ export function dailyCheck(
   const netGap = grossGap - refundGap;
   const pending =
     !pool.clear ||
+    rows.some((r) => r.receipt?.pendingPartial) ||
     pool.cash !== statement.gross - statement.refund ||
     rows.some((r) => r.status === 'reviewed' && (!r.bill || !r.receipt));
   const status =
@@ -31,7 +33,25 @@ export function dailyCheck(
         : pending
           ? 'pending'
           : 'balanced';
-  return { status, systemGross, systemRefund, grossGap, refundGap, netGap };
+  const partials = partialPairs(rows).map((x) => x.trial);
+  const reduction = partials.reduce((sum, x) => sum + x.pending, 0);
+  return {
+    status,
+    systemGross,
+    systemRefund,
+    grossGap,
+    refundGap,
+    netGap,
+    partialTrial: reduction
+      ? {
+          partials,
+          systemGross: systemGross - reduction,
+          systemNet: systemGross - reduction - systemRefund,
+          grossGap: grossGap + reduction,
+          netGap: netGap + reduction,
+        }
+      : undefined,
+  };
 }
 
 export function dailyMessage(check: ReturnType<typeof dailyCheck>) {

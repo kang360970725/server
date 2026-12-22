@@ -7,6 +7,7 @@ export type Receipt = {
   channelLabel?: string;
   orderStatus?: string;
   refundStatus?: string;
+  pendingPartial?: { cents: number; remaining: number };
   time: string;
   cents: number;
   refs: string[];

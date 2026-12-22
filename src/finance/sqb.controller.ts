@@ -72,6 +72,7 @@ import {
   getStatement,
   dueSlot,
   syncHint,
+  StatementTransportError,
 } from './sqb-worker';
 import {
   Controller,
@@ -172,6 +173,7 @@ export class SqbController {
   }
 
   private lastSlot = '';
+  private retry?: { slot: string; after: number };
   private lastAttempt?: { at: string; day: string; message: string };
 
   // A suspended or newly deployed instance may miss the exact cron minute.
@@ -185,7 +187,11 @@ export class SqbController {
   async catchUpSync() {
     if (syncMode() !== 'import' || !syncSchedule().from) return;
     const slot = dueSlot(new Date());
-    if (this.lastSlot !== slot.key) await this.scheduledSync();
+    if (
+      this.lastSlot !== slot.key ||
+      (this.retry?.slot === slot.key && this.retry.after <= Date.now())
+    )
+      await this.scheduledSync();
   }
 
   @Cron(syncCron, { timeZone: 'Asia/Shanghai' })
@@ -193,7 +199,14 @@ export class SqbController {
     const now = new Date();
     const { from: first } = syncSchedule();
     const slot = dueSlot(now);
-    if (!first || this.syncing || this.lastSlot === slot.key) return;
+    const retrying = this.lastSlot === slot.key;
+    if (
+      !first ||
+      this.syncing ||
+      (retrying && (this.retry?.slot !== slot.key || this.retry.after > +now))
+    )
+      return;
+    this.retry = undefined;
     this.lastSlot = slot.key;
     let issue = false;
     const report = (day: string, message: string, failed = false) => {
@@ -218,7 +231,9 @@ export class SqbController {
             day,
             result.mode === 'preview'
               ? '试算完成，未保存'
-              : '已保存 ' +
+              : !result.added
+                ? '同日流水已存在，已跳过重复保存，请查看分项校验'
+                : '已保存 ' +
                   result.added +
                   ' 笔流水' +
                   (result.check ? ' · ' + dailyMessage(result.check) : ''),
@@ -228,11 +243,36 @@ export class SqbController {
           if (offset === slot.offset) report(day, '已有日账或流水，已跳过');
           continue;
         }
+        if (error instanceof StatementTransportError) {
+          // An independent replica may have completed the job meanwhile.
+          const saved = await this.savedDay(day).catch(() => false);
+          if (saved) {
+            report(day, '已发现日账或流水，跳过重复采集，请查看分项校验');
+            continue;
+          }
+          const retry = !retrying && error.retryable && syncMode() === 'import';
+          if (retry)
+            this.retry = { slot: slot.key, after: Date.now() + 5 * 60000 };
+          report(
+            day,
+            error.message + (retry ? '，5 分钟后巡检重试一次' : ''),
+            true,
+          );
+          break;
+        }
         const status = error?.getStatus?.();
+        if (status === 409 && (await this.savedDay(day).catch(() => false))) {
+          report(
+            day,
+            '同日已有日账或流水，未覆盖。请查看分项校验并核实是否存在冲突',
+            true,
+          );
+          continue;
+        }
         report(
           day,
           status === 502
-            ? '采集失败，请查 sqb-worker 登录与导出日志'
+            ? '上游服务响应异常，请查主服务和采集器日志'
             : status === 400
               ? '账单校验失败，请核对日期、门店及导出完整性'
               : status === 409
@@ -372,6 +412,8 @@ export class SqbController {
       const cached = this.previews.get(key);
       const reuse = mode === 'preview' && cached?.expiresAt > Date.now();
       const file = { buffer: reuse ? cached.buffer : await getStatement(day) };
+      if (!operatorId)
+        Logger.log(day + ' FILE_RECEIVED ' + file.buffer.length, 'SQB');
       const actor = { user: { userId: operatorId } };
       const preview = await this.parseUpload(
         actor,
@@ -379,6 +421,11 @@ export class SqbController {
         { syncDay: day },
         true,
       );
+      if (!operatorId)
+        Logger.log(
+          day + ' FILE_VALIDATED ' + (preview.count + preview.duplicates),
+          'SQB',
+        );
       if (
         preview.duplicates &&
         (preview.count ||
@@ -598,7 +645,15 @@ export class SqbController {
               days[0],
               stores,
               lines.map((l) => [l.key, l.cents, l.time, l.fee, l.refs]).sort(),
-              local.map((r) => [r.id, r.cents, r.time]).sort(),
+              local
+                .map((r) => [
+                  r.id,
+                  r.cents,
+                  r.time,
+                  r.refundStatus,
+                  r.pendingPartial,
+                ])
+                .sort(),
             ]),
           )
           .digest('hex');
@@ -744,7 +799,12 @@ export class SqbController {
       reconcileSaved(this.db, data.rows),
       this.mergeLocks(day, data.rows),
     ]);
+    const displayRows = rows.map(
+      (row): Row =>
+        locks.has(identity(day, row)) ? { ...row, mergeLocked: true } : row,
+    );
     const pool = poolSummary(rows);
+    let syncSource: { automatic: boolean; at: Date } | undefined;
     let check: ReturnType<typeof dailyCheck> | undefined;
     if (day >= firstDailyStatement) {
       const [record, events] = await Promise.all([
@@ -757,7 +817,12 @@ export class SqbController {
           where: { day, caseId: 'day:' + day, action: 'sync' },
           orderBy: { version: 'desc' },
           take: 1,
-          select: { snapshot: true, version: true },
+          select: {
+            snapshot: true,
+            version: true,
+            operatorId: true,
+            createdAt: true,
+          },
         }),
       ]);
       const keys = (events[0]?.snapshot as { keys?: string[] } | undefined)
@@ -773,7 +838,13 @@ export class SqbController {
         bills.size === data.count &&
         new Set(keys).size === data.count &&
         keys.every((k) => bills.has(k));
-      check = dailyCheck(data, rows, verified, pool);
+      if (verified && events[0].createdAt) {
+        syncSource = {
+          automatic: events[0].operatorId === 0,
+          at: events[0].createdAt,
+        };
+      }
+      check = dailyCheck(data, displayRows, verified, pool);
     }
     const difference =
       data.gross -
@@ -781,10 +852,8 @@ export class SqbController {
       rows.reduce((sum, r) => sum + (r.receipt?.cents || 0), 0);
     return {
       ...data,
-      rows: rows.map(
-        (row): Row =>
-          locks.has(identity(day, row)) ? { ...row, mergeLocked: true } : row,
-      ),
+      rows: displayRows,
+      syncSource,
       difference,
       pool,
       check,
@@ -1007,6 +1076,7 @@ export class SqbController {
         channelLabel: r.channelLabel,
         orderStatus: r.orderStatus,
         refundStatus: r.refundStatus,
+        pendingPartial: r.kind === 'INITIAL' ? r.pendingPartial : undefined,
         orderId: r.orderId,
         serial: r.autoSerial,
         staff: r.dispatcherLabel,

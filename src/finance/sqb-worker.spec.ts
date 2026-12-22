@@ -464,15 +464,135 @@ describe('scheduled statements', () => {
     });
     let keys = ['a'];
     db.sqbFollowUp.findMany.mockImplementation(({ where }) =>
-      where.action === 'sync' ? [{ version: 1, snapshot: { keys } }] : [],
+      where.action === 'sync'
+        ? [
+            {
+              version: 1,
+              operatorId: 0,
+              createdAt: new Date(),
+              snapshot: { keys },
+            },
+          ]
+        : [],
     );
     expect(await c.list({ day: date })).toMatchObject({
       check: { status: 'balanced', netGap: 0 },
+      syncSource: { automatic: true },
     });
     keys = ['wrong'];
     expect(await c.list({ day: date })).toMatchObject({
       check: { status: 'incomplete' },
     });
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  it('projects a pending partial from the daily ledger only, excluding stored value', async () => {
+    const { db } = setup();
+    const day = '2026-12-21';
+    jest.setSystemTime(new Date('2026-12-22T15:15:00+08:00'));
+    const receipt = {
+      receiptId: 'ORDER:1',
+      orderId: 1,
+      channel: 'MANUAL_SHOUQIANBA',
+      autoSerial: 'test',
+      kind: 'INITIAL',
+      paymentTime: day + 'T17:34:51+08:00',
+      paidAmount: 128,
+      refundStatus: 'MANUAL_REQUIRED',
+      pendingPartial: { cents: 6400, remaining: 6400 },
+    };
+    const c = new SqbController(
+      { ...db, orderDispatch: { findMany: async () => [] } } as any,
+      {
+        dashboardReconciliation: async () => ({
+          data: {
+            rows: [
+              {
+                detailRows: [
+                  receipt,
+                  {
+                    ...receipt,
+                    orderId: 2,
+                    receiptId: 'ORDER:2',
+                    channel: 'BALANCE',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      } as any,
+    );
+    db.sqbStatementLine.findMany.mockImplementation(({ where }) =>
+      where.day === day
+        ? [
+            {
+              key: 'flow',
+              refs: ['ref'],
+              day,
+              time: day + ' 17:33:29',
+              cents: 6400,
+              fee: 0,
+            },
+          ]
+        : [],
+    );
+    db.financeDailyReceipt.findFirst.mockResolvedValue({
+      version: 1,
+      gross: 64,
+      refund: 0,
+    });
+    db.sqbFollowUp.findMany.mockImplementation(({ where }) =>
+      where.action === 'sync'
+        ? [
+            {
+              version: 1,
+              snapshot: { keys: ['flow'] },
+              createdAt: new Date(),
+              operatorId: 7,
+            },
+          ]
+        : [],
+    );
+    expect(await c.list({ day })).toMatchObject({
+      difference: -6400,
+      syncSource: { automatic: false },
+      check: {
+        status: 'difference',
+        systemGross: 12800,
+        netGap: -6400,
+        partialTrial: { netGap: 0, systemNet: 6400 },
+      },
+    });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(worker.getStatement).not.toHaveBeenCalled();
+  });
+  it('retries a transient problem only once per slot and skips a concurrently saved day', async () => {
+    process.env.SQB_SYNC_MODE = 'import';
+    process.env.SQB_SYNC_FROM = '2026-12-21';
+    jest.setSystemTime(new Date('2026-12-22T15:15:00+08:00'));
+    const { c, db } = setup();
+    jest
+      .mocked(worker.getStatement)
+      .mockRejectedValue(new worker.StatementTransportError('采集器忙', true));
+    await c.scheduledSync();
+    await c.catchUpSync();
+    expect(worker.getStatement).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(300000);
+    await c.catchUpSync();
+    jest.advanceTimersByTime(300000);
+    await c.catchUpSync();
+    expect(worker.getStatement).toHaveBeenCalledTimes(2);
+    jest.setSystemTime(new Date('2026-12-22T18:15:00+08:00'));
+    db.financeDailyReceipt.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ version: 1 });
+    await c.scheduledSync();
+    jest.advanceTimersByTime(300000);
+    await c.catchUpSync();
+    expect(worker.getStatement).toHaveBeenCalledTimes(3);
+    expect((await c.list({ day: '2026-12-21' })).syncAttempt.message).toContain(
+      '跳过',
+    );
     expect(db.$transaction).not.toHaveBeenCalled();
   });
   it('never schedules pre-cutover statements or downloads before the first slot', async () => {

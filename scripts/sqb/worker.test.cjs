@@ -79,3 +79,47 @@ test('signed historical range and individual day work beyond seven days, never c
     ['2024-01-01', false, true, true],
   ]);
 });
+
+test('two signed replicas share only an active same-day export', async (t) => {
+  const secret = randomBytes(32).toString('hex');
+  const day = '2024-01-02';
+  let release;
+  const wait = new Promise((resolve) => {
+    release = resolve;
+  });
+  let count = 0;
+  const server = worker(secret, async () => {
+    count++;
+    await wait;
+    return Buffer.from('workbook');
+  });
+  let arrived = 0;
+  server.on('request', () => {
+    if (++arrived === 2) release();
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  t.after(() => server.close());
+  const send = () => {
+    const ts = String(Date.now()),
+      nonce = randomBytes(16).toString('hex');
+    return fetch('http://127.0.0.1:' + server.address().port + '/statement', {
+      method: 'POST',
+      headers: {
+        'x-sqb-ts': ts,
+        'x-sqb-nonce': nonce,
+        'x-sqb-day': day,
+        'x-sqb-signature': createHmac('sha256', secret)
+          .update([day, ts, nonce].join('\n'))
+          .digest('hex'),
+      },
+    });
+  };
+  for (const response of await Promise.all([send(), send()])) {
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'workbook');
+    assert.match(response.headers.get('x-sqb-sha256'), /^[0-9a-f]{64}$/);
+  }
+  assert.equal(count, 1);
+  await (await send()).text();
+  assert.equal(count, 2);
+});

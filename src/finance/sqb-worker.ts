@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import {
   BadGatewayException,
   ServiceUnavailableException,
@@ -70,6 +70,75 @@ export function syncHint() {
   return hints.join(' ');
 }
 
+export class StatementTransportError extends BadGatewayException {
+  constructor(
+    message: string,
+    readonly retryable = false,
+  ) {
+    super(message);
+  }
+}
+
+// A gateway may reframe the response as chunked or compress it. Bound the
+// decoded stream even when Content-Length is absent or describes wire bytes.
+async function readStatement(response: Response) {
+  const fail = (message: string, retry = false): never => {
+    throw new StatementTransportError(message, retry);
+  };
+  const { status, headers, body } = response;
+  if (status !== 200) {
+    await body?.cancel().catch(() => {});
+    if (status === 409) fail('采集器忙或请求重复（409）', true);
+    if (status === 401 || status === 403)
+      fail('采集器鉴权失败，请核对密钥和系统时间');
+    const stage = headers.get('x-sqb-error');
+    if (stage === 'LOGIN_REQUIRED') fail('收钱吧登录需人工核查');
+    if (stage === 'EXPORT_FAILED') fail('收钱吧导出未完成，请查采集器导出日志');
+    fail(
+      '采集服务返回 HTTP ' + status,
+      [408, 429, 502, 503, 504].includes(status),
+    );
+  }
+  if (!body) return fail('采集器未返回文件', true);
+  const limit = 5242880;
+  const encoding = headers.get('content-encoding')?.toLowerCase();
+  const length = headers.get('content-length');
+  const digest = headers.get('x-sqb-sha256');
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    if (
+      !/^application\/octet-stream(?:;|$)/i.test(
+        headers.get('content-type') || '',
+      )
+    )
+      fail('采集响应并非账单文件，请检查网关与服务地址');
+    if (length !== null && (!/^\d+$/.test(length) || Number(length) > limit))
+      fail('采集账单长度异常');
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) fail('采集账单超过 5 MB 限制');
+      chunks.push(Buffer.from(value));
+    }
+    if (
+      !size ||
+      (length !== null &&
+        (!encoding || encoding === 'identity') &&
+        size !== Number(length))
+    )
+      fail('账单传输不完整', true);
+    const buffer = Buffer.concat(chunks, size);
+    if (digest && createHash('sha256').update(buffer).digest('hex') !== digest)
+      fail('账单传输校验失败', true);
+    return buffer;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export async function getStatement(day: string) {
   if (syncMode() === 'off')
     throw new ServiceUnavailableException('未配置收钱吧自动同步');
@@ -93,24 +162,21 @@ export async function getStatement(day: string) {
       redirect: 'error',
       signal: AbortSignal.timeout(180000),
       headers: {
+        'accept-encoding': 'identity',
         'x-sqb-day': day,
         'x-sqb-ts': ts,
         'x-sqb-nonce': nonce,
         'x-sqb-signature': signature,
       },
     });
-    const size = Number(response.headers.get('content-length'));
-    if (
-      !response.ok ||
-      !size ||
-      size > 5242880 ||
-      response.headers.get('content-encoding')
-    )
-      throw Error();
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length !== size) throw Error();
-    return buffer;
-  } catch {
-    throw new BadGatewayException('采集失败，请查看采集服务登录与导出状态');
+    return await readStatement(response);
+  } catch (error) {
+    if (error instanceof StatementTransportError) throw error;
+    throw new StatementTransportError(
+      ['AbortError', 'TimeoutError'].includes(error?.name)
+        ? '等待采集响应超时'
+        : '采集器连接或文件传输中断',
+      true,
+    );
   }
 }

@@ -2,12 +2,12 @@
 delete process.env.DEBUG;
 delete process.env.PWDEBUG;
 const http = require('node:http');
-const { createHmac, timingSafeEqual } = require('node:crypto');
+const { createHash, createHmac, timingSafeEqual } = require('node:crypto');
 const { download } = require('./browser.cjs');
 function worker(secret, collect = download) {
   if (!secret || secret.length < 32) throw Error('SQB_WORKER_SECRET 未配置');
   const seen = new Map();
-  let busy = false;
+  let active;
   return http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const end = (code) => {
@@ -37,7 +37,7 @@ function worker(secret, collect = download) {
     if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected)))
       return end(401);
     for (const [k, expiry] of seen) if (expiry < now) seen.delete(k);
-    if (seen.has(nonce) || busy) return end(409);
+    if (seen.has(nonce) || (active && active.day !== day)) return end(409);
     seen.set(nonce, now + 240000);
     // Both endpoints of a range are covered by the existing signature.
     const [start, endDay = start] = day.split('..');
@@ -56,26 +56,45 @@ function worker(secret, collect = download) {
       start.slice(0, 7) !== endDay.slice(0, 7)
     )
       return end(400);
-    busy = true;
+    // Independently authenticated replicas can share the same in-flight export.
+    // Never cache a file after completion or reuse it for a different date.
+    res.once('close', () => {
+      if (!res.writableFinished)
+        console.warn('SQB', day, 'CLIENT_DISCONNECTED');
+    });
     try {
-      const data =
-        start === endDay
-          ? await collect(start, false, true, true)
-          : await collect(start, false, true, true, endDay);
+      if (!active) {
+        const file = Promise.resolve()
+          .then(() =>
+            start === endDay
+              ? collect(start, false, true, true)
+              : collect(start, false, true, true, endDay),
+          )
+          .finally(() => {
+            active = undefined;
+          });
+        active = { day, file };
+      }
+      const data = await active.file;
+      if (res.destroyed) return;
+      res.on('finish', () =>
+        console.log('SQB', day, 'RESPONSE_SENT', data.length),
+      );
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': data.length,
+        'X-SQB-SHA256': createHash('sha256').update(data).digest('hex'),
       });
       res.end(data);
     } catch (e) {
-      console.error(
-        'SQB',
-        day,
-        /验证|登录|凭据/.test(e.message) ? 'LOGIN_REQUIRED' : 'EXPORT_FAILED',
-      );
-      end(502);
-    } finally {
-      busy = false;
+      const code = /验证|登录|凭据/.test(e.message)
+        ? 'LOGIN_REQUIRED'
+        : 'EXPORT_FAILED';
+      console.error('SQB', day, code);
+      if (!res.headersSent && !res.destroyed) {
+        res.setHeader('X-SQB-Error', code);
+        end(502);
+      }
     }
   });
 }

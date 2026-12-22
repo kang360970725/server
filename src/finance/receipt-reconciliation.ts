@@ -19,7 +19,21 @@ export function receiptRange(input: { startDate?: string; endDate?: string }) {
   return { startAt, endAt, startDate: start, endDate: end };
 }
 
+// Include only an isolated partial refund. A successful refund already has a
+// signed cash entry, and mixed histories require the original receipts.
+export function pendingPartial(refunds: readonly {
+  status: string; refundType: string; amount: unknown; remainingAmount: unknown; externalRefundId?: string | null;
+}[] | undefined) {
+  if (refunds?.length !== 1) return;
+  const [refund] = refunds;
+  if (refund.status !== 'MANUAL_REQUIRED' || refund.refundType !== 'PARTIAL' || refund.externalRefundId) return;
+  const cents = Math.round(Number(refund.amount) * 100);
+  const remaining = Math.round(Number(refund.remainingAmount) * 100);
+  if (cents > 0 && remaining > 0) return { cents, remaining };
+}
+
 export type ReceiptItem = {
+  pendingPartial?: ReturnType<typeof pendingPartial>;
   receiptId: string; refundNo?:string; externalRefundId?:string|null; kind: string; orderId?: number; autoSerial: string;
   paymentTime: Date | string; paidAmount: number; channel: string; orderSource: string;
   dispatcherId?: number | null; dispatcherName?: string | null; dispatcherUserType?: string | null;
