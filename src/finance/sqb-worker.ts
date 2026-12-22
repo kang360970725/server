@@ -17,6 +17,9 @@ export function dailyCatchupDays() {
   const value = Number(process.env.SQB_DAILY_CATCHUP_DAYS);
   return Number.isSafeInteger(value) && value >= 1 && value <= 31 ? value : 7;
 }
+// Earlier trading days are reserved for manual reconciliation, even on
+// installations that still have the original month-wide configuration.
+export const firstDailyStatement = '2026-12-20';
 const syncHours = [15, 18, 22];
 const syncMinute = 15;
 export const syncCron = `0 ${syncMinute} ${syncHours.join(',')} * * *`;
@@ -31,7 +34,7 @@ export function syncSchedule() {
   )
     return { from: null, times: [] };
   return {
-    from,
+    from: from < firstDailyStatement ? firstDailyStatement : from,
     times: syncHours.map((hour) => `${hour}:${syncMinute}`),
   };
 }

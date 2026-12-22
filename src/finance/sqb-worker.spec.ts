@@ -250,7 +250,12 @@ describe('scheduled statements', () => {
   });
   it('skips existing daily bills, imports only the missing day and marks scheduled provenance', async () => {
     const { db, c } = setup();
-    process.env.SQB_SYNC_FROM = day;
+    const target = '2026-12-20';
+    jest.setSystemTime(new Date('2026-12-22T15:15:00+08:00'));
+    jest
+      .mocked(worker.getStatement)
+      .mockResolvedValue(Buffer.from(file.toString().replace(day, target)));
+    process.env.SQB_SYNC_FROM = '2026-12-01';
     process.env.SQB_SYNC_MODE = 'import';
     db.financeDailyReceipt.findFirst.mockResolvedValueOnce({ version: 1 });
     db.sqbStatementLine.findMany
@@ -258,8 +263,8 @@ describe('scheduled statements', () => {
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([
         {
-          day,
-          time: day + ' 00:02:00',
+          day: target,
+          time: target + ' 00:02:00',
           key: 'a',
           refs: ['000123'],
           cents: 1234,
@@ -268,8 +273,21 @@ describe('scheduled statements', () => {
       ]);
     await c.scheduledSync();
     expect(worker.getStatement).toHaveBeenCalledTimes(1);
+    expect(worker.getStatement).toHaveBeenCalledWith(target);
+    expect(
+      db.sqbFollowUp.create.mock.calls[0][0].data.snapshot.check,
+    ).toMatchObject({
+      status: 'difference',
+      grossGap: 1234,
+      refundGap: 0,
+      netGap: 1234,
+    });
     expect(db.financeDailyReceipt.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({ day, operatorId: 0, gross: 12.34 }),
+      data: expect.objectContaining({
+        day: target,
+        operatorId: 0,
+        gross: 12.34,
+      }),
     });
   });
   it('skips an existing day even without lines or when the daily summary is missing', async () => {
@@ -283,7 +301,7 @@ describe('scheduled statements', () => {
       count: 0,
       syncBlocked: true,
       syncBlockedReason: expect.stringContaining('已有日账'),
-      syncSchedule: { from: day, times: ['15:15', '18:15', '22:15'] },
+      syncSchedule: { from: '2026-12-20', times: ['15:15', '18:15', '22:15'] },
     });
     await expect(c.sync(actor, { day, mode: 'preview' })).rejects.toThrow(
       '无需重复抓取',
@@ -378,23 +396,118 @@ describe('scheduled statements', () => {
     await c.scheduledSync();
     expect(worker.getStatement).not.toHaveBeenCalled();
   });
+  it('retries a failed download in the next slot without repeating it on heartbeats', async () => {
+    const { c } = setup();
+    process.env.SQB_SYNC_MODE = 'import';
+    process.env.SQB_SYNC_FROM = '2026-12-20';
+    const collect = jest
+      .spyOn(c as any, 'collect')
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValue({ mode: 'import', added: 1 });
+    jest.setSystemTime(new Date('2026-12-21T15:15:00+08:00'));
+    await c.scheduledSync();
+    await c.catchUpSync();
+    expect(collect).toHaveBeenCalledTimes(1);
+    jest.setSystemTime(new Date('2026-12-21T18:15:00+08:00'));
+    await c.catchUpSync();
+    expect(collect.mock.calls).toEqual([
+      ['2026-12-20', 0],
+      ['2026-12-20', 0],
+    ]);
+  });
+  it('only closes a complete current daily statement with matching sync evidence', async () => {
+    const { db } = setup();
+    const date = '2026-12-20';
+    jest.setSystemTime(new Date('2026-12-21T15:15:00+08:00'));
+    const c = new SqbController(
+      db as any,
+      {
+        dashboardReconciliation: async () => ({
+          data: {
+            rows: [
+              {
+                detailRows: [
+                  {
+                    receiptId: 'ORDER:1',
+                    channel: 'MANUAL',
+                    paidAmount: 12.34,
+                    paymentTime: date + 'T12:00:00+08:00',
+                    kind: 'INITIAL',
+                    autoSerial: 'refA',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      } as any,
+    );
+    db.sqbStatementLine.findMany.mockImplementation(({ where }) =>
+      where.day === date
+        ? [
+            {
+              key: 'a',
+              day: date,
+              time: date + ' 12:00:00',
+              refs: ['refA'],
+              cents: 1234,
+              fee: 5,
+            },
+          ]
+        : [],
+    );
+    db.financeDailyReceipt.findFirst.mockResolvedValue({
+      day: date,
+      version: 1,
+      gross: 12.34,
+      refund: 0,
+    });
+    let keys = ['a'];
+    db.sqbFollowUp.findMany.mockImplementation(({ where }) =>
+      where.action === 'sync' ? [{ version: 1, snapshot: { keys } }] : [],
+    );
+    expect(await c.list({ day: date })).toMatchObject({
+      check: { status: 'balanced', netGap: 0 },
+    });
+    keys = ['wrong'];
+    expect(await c.list({ day: date })).toMatchObject({
+      check: { status: 'incomplete' },
+    });
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  it('never schedules pre-cutover statements or downloads before the first slot', async () => {
+    const { c } = setup();
+    process.env.SQB_SYNC_MODE = 'import';
+    process.env.SQB_SYNC_FROM = '2026-12-01';
+    const collect = jest
+      .spyOn(c as any, 'collect')
+      .mockResolvedValue({ mode: 'import', added: 1 });
+    jest.setSystemTime(new Date('2026-12-21T15:14:59+08:00'));
+    await c.onSyncStartup();
+    expect(collect).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1000);
+    await c.catchUpSync();
+    expect(collect.mock.calls).toEqual([['2026-12-20', 0]]);
+    process.env.SQB_SYNC_FROM = '2027-01-01';
+    expect(worker.syncSchedule().from).toBe('2027-01-01');
+  });
   it('catches up after a restart and does not scan more than once per elapsed slot', async () => {
     const { c, db } = setup();
     process.env.SQB_SYNC_MODE = 'import';
-    process.env.SQB_SYNC_FROM = '2026-12-18';
+    process.env.SQB_SYNC_FROM = '2026-12-20';
     const collect = jest
       .spyOn(c as any, 'collect')
       .mockResolvedValue({ mode: 'import', added: 3 });
-    jest.setSystemTime(new Date('2026-12-20T09:00:00+08:00'));
+    jest.setSystemTime(new Date('2026-12-22T09:00:00+08:00'));
     await c.onSyncStartup();
-    expect(collect.mock.calls).toEqual([['2026-12-18', 0]]);
-    jest.setSystemTime(new Date('2026-12-20T17:00:00+08:00'));
+    expect(collect.mock.calls).toEqual([['2026-12-20', 0]]);
+    jest.setSystemTime(new Date('2026-12-22T17:00:00+08:00'));
     await c.catchUpSync();
     await c.catchUpSync();
     await c.scheduledSync();
     expect(collect.mock.calls.slice(1)).toEqual([
-      ['2026-12-19', 0],
-      ['2026-12-18', 0],
+      ['2026-12-21', 0],
+      ['2026-12-20', 0],
     ]);
     expect(db.$transaction).not.toHaveBeenCalled();
   });
@@ -404,7 +517,8 @@ describe('scheduled statements', () => {
     process.env.SQB_SYNC_MODE = 'import';
     expect((await c.list({ day })).syncHint).toContain('SQB_SYNC_FROM');
     await c.onSyncStartup();
-    process.env.SQB_SYNC_FROM = ' 2026-12-18 ';
+    jest.setSystemTime(new Date('2026-12-21T15:15:00+08:00'));
+    process.env.SQB_SYNC_FROM = ' 2026-12-20 ';
     db.financeDailyReceipt.findFirst.mockResolvedValue({ day });
     await c.onSyncStartup();
     expect((await c.list({ day })).syncAttempt.message).toContain('跳过');

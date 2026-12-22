@@ -1,3 +1,4 @@
+import { dailyCheck, dailyMessage } from './sqb-daily';
 import {
   monthDays,
   missingRanges,
@@ -64,6 +65,7 @@ import { Cron, Interval, Timeout } from '@nestjs/schedule';
 import { Logger } from '@nestjs/common';
 import {
   dailyCatchupDays,
+  firstDailyStatement,
   syncMode,
   syncCron,
   syncSchedule,
@@ -202,7 +204,11 @@ export class SqbController {
       else Logger.log(day + ' ' + message, 'SQB');
     };
     // Do not expand the production auto-write horizon when enabling historical previews.
-    for (let offset = slot.offset; offset <= dailyCatchupDays(); offset++) {
+    for (
+      let offset = slot.offset;
+      offset < slot.offset + dailyCatchupDays();
+      offset++
+    ) {
       const day = shanghaiReceiptDay(new Date(+now - offset * 86400000));
       if (day < first) break;
       try {
@@ -212,7 +218,10 @@ export class SqbController {
             day,
             result.mode === 'preview'
               ? '试算完成，未保存'
-              : '已保存 ' + result.added + ' 笔流水',
+              : '已保存 ' +
+                  result.added +
+                  ' 笔流水' +
+                  (result.check ? ' · ' + dailyMessage(result.check) : ''),
           );
       } catch (error) {
         if (error instanceof AlreadySaved) {
@@ -383,20 +392,19 @@ export class SqbController {
         confirmation !== preview.confirmation
       )
         throw new ConflictException('流水或系统记录已变化，请重新试算后保存');
-      const added =
+      const saved =
         (mode === 'import' || !!confirmation) && preview.count
-          ? (
-              await this.parseUpload(
-                actor,
-                file,
-                {
-                  syncDay: day,
-                  confirm: preview.token,
-                },
-                true,
-              )
-            ).count
-          : 0;
+          ? await this.parseUpload(
+              actor,
+              file,
+              {
+                syncDay: day,
+                confirm: preview.token,
+              },
+              true,
+            )
+          : undefined;
+      const added = saved?.count ?? 0;
       if (added && cached) {
         clearTimeout(cached.timer);
         this.previews.delete(key);
@@ -441,6 +449,7 @@ export class SqbController {
               )
             : undefined,
         added,
+        check: saved?.check,
         count: preview.count + preview.duplicates,
         net: preview.count ? preview.gross - preview.refund : null,
         trial:
@@ -557,7 +566,13 @@ export class SqbController {
       .update(file.buffer)
       .update(JSON.stringify(fresh.map((r) => r.key)))
       .digest('hex');
+    // The automatic boundary also applies to neighbouring-day receipt hints.
+    const readReceipts = (day: string) =>
+      internal && req.user.userId === 0 && day === syncSchedule().from
+        ? this.receiptPeriod(day, shanghaiReceiptDay(validateDay(day).endAt))
+        : this.receipts(day);
     const summary = {
+      check: undefined as ReturnType<typeof dailyCheck> | undefined,
       confirmation: undefined as string | undefined,
       token,
       days,
@@ -571,7 +586,7 @@ export class SqbController {
     };
     if (!body.confirm) {
       if (days.length !== 1 || !fresh.length) return summary;
-      const receipts = await this.receipts(days[0]);
+      const receipts = await readReceipts(days[0]);
       const local = receipts.filter((r) => r.time.startsWith(days[0]));
       const rows = matchBills(days[0], lines, receipts, []);
       // Cloud exports may regenerate workbook metadata. Compare the actual ledger entries.
@@ -612,7 +627,7 @@ export class SqbController {
     const operatorId = req.user.userId;
     const inputs = new Map<string, Receipt[]>();
     for (const day of new Set(fresh.map((l) => l.day)))
-      inputs.set(day, await this.receipts(day));
+      inputs.set(day, await readReceipts(day));
     try {
       await this.db.$transaction(
         async (tx) => {
@@ -649,6 +664,13 @@ export class SqbController {
               where: { day },
               orderBy: { version: 'desc' },
             });
+            if (internal && day >= firstDailyStatement) {
+              summary.check = dailyCheck(
+                { ...sums, count: all.length },
+                rows,
+                verified && all.length === fresh.length,
+              );
+            }
             await tx.sqbFollowUp.create({
               data: {
                 caseId: 'day:' + day,
@@ -659,6 +681,7 @@ export class SqbController {
                 note: historical ? '换单核查 · 历史账单补录' : '',
                 snapshot: JSON.parse(
                   JSON.stringify({
+                    check: summary.check,
                     rows: openRows(rows),
                     keys: internal
                       ? fresh.filter((l) => l.day === day).map((l) => l.key)
@@ -721,6 +744,37 @@ export class SqbController {
       reconcileSaved(this.db, data.rows),
       this.mergeLocks(day, data.rows),
     ]);
+    const pool = poolSummary(rows);
+    let check: ReturnType<typeof dailyCheck> | undefined;
+    if (day >= firstDailyStatement) {
+      const [record, events] = await Promise.all([
+        this.db.financeDailyReceipt.findFirst({
+          where: { day },
+          orderBy: { version: 'desc' },
+          select: { gross: true, refund: true, version: true },
+        }),
+        this.db.sqbFollowUp.findMany({
+          where: { day, caseId: 'day:' + day, action: 'sync' },
+          orderBy: { version: 'desc' },
+          take: 1,
+          select: { snapshot: true, version: true },
+        }),
+      ]);
+      const keys = (events[0]?.snapshot as { keys?: string[] } | undefined)
+        ?.keys;
+      const bills = new Set(rows.flatMap((r) => (r.bill ? [r.bill.key] : [])));
+      const verified =
+        !!record &&
+        record.version === events[0]?.version &&
+        Math.round(Number(record.gross) * 100) === data.gross &&
+        Math.round(Number(record.refund) * 100) === data.refund &&
+        Array.isArray(keys) &&
+        keys.length === data.count &&
+        bills.size === data.count &&
+        new Set(keys).size === data.count &&
+        keys.every((k) => bills.has(k));
+      check = dailyCheck(data, rows, verified, pool);
+    }
     const difference =
       data.gross -
       data.refund -
@@ -732,7 +786,8 @@ export class SqbController {
           locks.has(identity(day, row)) ? { ...row, mergeLocked: true } : row,
       ),
       difference,
-      pool: poolSummary(rows),
+      pool,
+      check,
       duplicateAdjustment: data.rows.reduce(
         (sum, r) => sum + (r.duplicateAdjustment || 0),
         0,
